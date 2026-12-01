@@ -228,24 +228,60 @@ private class ConsulServiceDiscoveryAlgImpl[F[_] : Temporal : Logger : Random](c
                                   client: Client[F],
                                   entryPoint: Option[EntryPoint[F]],
                                  ): Resource[F, Signal[F, Vector[Uri.Authority]]] =
-    Stream.unfoldEval(none[ConsulIndex]) { maybeIndex =>
-        inNewLinkedRootSpan(entryPoint) { // since this is a background task, it doesn't make sense
-                                          // to directly attach it to the trace that initially started it,
-                                          // but linking it to the new root span is helpful
-          lookup(serviceName, consulBase, maybeIndex, longPollTimeout, client)
-            .map(_.leftMap(_.some)) // if we successfully got values, wrap them in Some so we can unNone later
-            .handleErrorWith {
-              // TODO maybe we should introduce some kind of escalating delay here?
-              Logger[F].warn(_)("🔥 An exception occurred getting service details from Consul; retrying")
-                .as((none[Vector[Uri.Authority]], maybeIndex)) // continue successfully, but emit None so the failure can be filtered out later
+    Stream.unfoldEval(none[ConsulIndex] -> maxRetryDelayWithoutInstances) { case (maybeIndex, maxRetryDelay) =>
+        retryWithBackoff(maxRetryDelay) {
+          inNewLinkedRootSpan(entryPoint) { // since this is a background task, it doesn't make sense
+                                            // to directly attach it to the trace that initially started it,
+                                            // but linking it to the new root span is helpful
+            lookup(serviceName, consulBase, maybeIndex, longPollTimeout, client)
+          }
+            .onError { case ex =>
+              Logger[F].warn(ex)("🔥 An exception occurred getting service details from Consul; retrying")
             }
-            .map(_.some) // this stream will unfold forever (well, until its Resource is finalized)
+        }.map { case (authorities, nextIndex) =>
+          val nextMaxRetryDelay = if (authorities.isEmpty) maxRetryDelayWithoutInstances else maxRetryDelayWithInstances
+          (authorities, nextIndex -> nextMaxRetryDelay).some // this stream will unfold forever (well, until its Resource is finalized)
         }
       }
-      .unNone          // errors returned by `lookup` are emitted as None, so filter them out
       .hold1Resource
       .map(_.changes)
       .onFinalize(Logger[F].trace(s"👋 shutting down continuallyUpdating($serviceName, …)"))
+
+  private val initialRetryDelay: FiniteDuration = 250.millis
+
+  /**
+   * While no instances are known (before the first successful lookup, or after one that found none),
+   * requests for the service wait for an instance; keep retries close together so they get one soon
+   * after Consul becomes reachable.
+   */
+  private val maxRetryDelayWithoutInstances: FiniteDuration = 1.second
+
+  /**
+   * While instances are known, they keep being served while lookups fail, so back off further.
+   */
+  private val maxRetryDelayWithInstances: FiniteDuration = 30.seconds
+
+  /**
+   * Runs `fa` until it succeeds, which may be never: it keeps retrying until it's canceled, e.g. when its
+   * Resource is finalized. Consecutive attempts start at least a delay apart, so a lookup that fails fast can't
+   * spin; the delay starts at `initialRetryDelay` and doubles after each failure, up to `maxRetryDelay`. An
+   * attempt that ran at least `maxRetryDelay` before failing wasn't spinning, so it's retried immediately and the
+   * delay starts over.
+   */
+  private def retryWithBackoff[A](maxRetryDelay: FiniteDuration)
+                                 (fa: F[A]): F[A] = {
+    def attempt(retryDelay: FiniteDuration): F[A] =
+      Clock[F].timed(fa.attempt).flatMap {
+        case (_, Right(a)) =>
+          a.pure[F]
+        case (elapsed, Left(_)) if elapsed >= maxRetryDelay =>
+          attempt(initialRetryDelay)
+        case (elapsed, Left(_)) =>
+          Temporal[F].sleep((retryDelay - elapsed).max(Duration.Zero)) >> attempt((retryDelay * 2).min(maxRetryDelay))
+      }
+
+    attempt(initialRetryDelay)
+  }
 
   private def inNewLinkedRootSpan[A](entryPoint: Option[EntryPoint[F]])
                                     (fa: F[A]): F[A] =

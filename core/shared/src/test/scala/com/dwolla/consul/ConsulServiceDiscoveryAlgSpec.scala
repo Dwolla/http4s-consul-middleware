@@ -8,7 +8,7 @@ import cats.effect.syntax.all._
 import cats.effect.testkit.TestControl
 import cats.syntax.all._
 import com.comcast.ip4s.Arbitraries._
-import com.comcast.ip4s.{IpAddress, Port}
+import com.comcast.ip4s._
 import com.dwolla.consul.ConsulApi.Service._
 import com.dwolla.consul.ConsulApi.ServiceProgression
 import com.dwolla.consul.arbitraries._
@@ -18,7 +18,7 @@ import io.circe.{Encoder, Json}
 import fs2._
 import fs2.concurrent.SignallingRef
 import munit.{CatsEffectSuite, ScalaCheckEffectSuite}
-import natchez.Span
+import natchez.{EntryPoint, Kernel, Span}
 import natchez.noop.NoopEntrypoint
 import org.http4s.Uri.Host
 import org.http4s._
@@ -30,7 +30,9 @@ import org.http4s.syntax.all._
 import org.scalacheck.Arbitrary.arbitrary
 import org.scalacheck._
 import org.scalacheck.effect.PropF
+import org.typelevel.log4cats.extras.LogLevel
 import org.typelevel.log4cats.testing.TestingLoggerFactory
+import org.typelevel.log4cats.testing.TestingLoggerFactory.LogMessage
 
 import scala.concurrent.duration._
 import scala.util
@@ -39,6 +41,8 @@ class ConsulServiceDiscoveryAlgSpec
   extends CatsEffectSuite
     with ScalaCheckEffectSuite
     with cats.effect.std.ArbitraryRandom {
+  import ConsulServiceDiscoveryAlgSpec._
+
   test("Consul service lookup URI construction") {
     Prop.forAll { (consulBase: Uri,
                    serviceName: ServiceName,
@@ -133,6 +137,334 @@ class ConsulServiceDiscoveryAlgSpec
           assert(!logged.exists(_.throwOpt.isDefined), logged.filter(message => message.throwOpt.isDefined).mkString("\n"))
         }
     }
+  }
+
+  private val backoffServiceName = ServiceName("backoff-test-service")
+  private val backoffServiceAddress = ip"10.0.0.1"
+  private val backoffServicePort = port"8080"
+  private val backoffService =
+    ConsulApi.Service(backoffServiceName, backoffServiceAddress.some, ip"10.0.0.2", backoffServicePort, isHealthy = true)
+  private val backoffServiceAuthority =
+    Uri.Authority(None, Host.fromIpAddress(backoffServiceAddress), backoffServicePort.value.some)
+
+  private val answers: ScriptedOutcome = Answers(Vector(backoffService))
+  private val answersWithNoInstances: ScriptedOutcome = Answers(Vector.empty)
+
+  /** A Consul stub whose Nth request answers or fails as `outcomes(N)` says, recording whether it
+    * answered and when it started. Requests beyond the script fail immediately, until `maxRequests`,
+    * after which they hang so that a missing backoff shows up as a failed assertion instead of an
+    * endless loop in simulated time.
+    */
+  private def scriptedConsul(outcomes: Vector[ScriptedOutcome]): IO[(Client[IO], IO[Vector[ScriptedRequest]])] = {
+    val maxRequests = 100
+
+    Ref[IO].of(Vector.empty[ScriptedRequest]).map { requests =>
+      val app = HttpApp[IO] { _ =>
+        IO.monotonic
+          .flatMap { now =>
+            requests.modify { seen =>
+              val outcome = outcomes.lift(seen.length).getOrElse(failsImmediately)
+              val answered = outcome match {
+                case Answers(_) => true
+                case FailsAfter(_) | NeverAnswers => false
+              }
+              (seen :+ ScriptedRequest(answered, now), (seen.length, outcome))
+            }
+          }
+          .flatMap {
+            case (requestNumber, _) if requestNumber >= maxRequests =>
+              IO.never
+            case (_, Answers(instances)) =>
+              Response[IO](Status.Ok).withEntity(instances.asJson).pure[IO]
+            case (_, FailsAfter(duration)) =>
+              scriptedFailure.raiseError[IO, Response[IO]].delayBy(duration)
+            case (_, NeverAnswers) =>
+              IO.never
+          }
+      }
+
+      (Client.fromHttpApp(app), requests.get)
+    }
+  }
+
+  /** Runs `f` with an alg built on `client`, and returns its result with everything the alg logged. */
+  private def withAlg[A](client: Client[IO],
+                         longPollTimeout: FiniteDuration = 5.seconds,
+                         entryPoint: Option[EntryPoint[IO]] = None)
+                        (f: ConsulServiceDiscoveryAlg[IO] => IO[A]): IO[(A, Vector[LogMessage])] =
+    Random.scalaUtilRandomSeedInt[IO](42).flatMap { implicit random =>
+      TestingLoggerFactory.ref[IO]().flatMap { implicit loggerFactory: TestingLoggerFactory[IO] =>
+        IO.local(Span.noop[IO]).flatMap { implicit ioLocal =>
+          entryPoint
+            .fold(ConsulServiceDiscoveryAlg(uri"/", longPollTimeout, client))(ConsulServiceDiscoveryAlg(uri"/", longPollTimeout, client, _))
+            .flatMap(f)
+            .product(loggerFactory.logged)
+        }
+      }
+    }
+
+  /** The timeout the alg puts on each lookup: Consul may hold a long poll up to 1/16 longer than asked, plus a second. */
+  private def clientSideTimeout(longPollTimeout: FiniteDuration): FiniteDuration =
+    longPollTimeout * 17 / 16 + 1.second
+
+  private def gaps(times: Vector[FiniteDuration]): Vector[FiniteDuration] =
+    times.zip(times.drop(1)).map { case (a, b) => b - a }
+
+  private def retryWarnings(logged: Vector[LogMessage]): Vector[LogMessage] =
+    logged.filter(message => message.level == LogLevel.Warn && message.message.contains("retrying"))
+
+  test("after a successful lookup, failed lookups are retried with exponential backoff capped at 30 seconds, each logging a warning") {
+    val program =
+      scriptedConsul(Vector(answers)).flatMap { case (client, requests) =>
+        withAlg(client) {
+          _.authoritiesForService(backoffServiceName).use { getter =>
+            IO.sleep(100.seconds) >> (getter, requests).tupled
+          }
+        }
+      }
+
+    TestControl.executeEmbed(program).map { case ((served, requests), logged) =>
+      val failedRequests = requests.filterNot(_.answered)
+      assertEquals(served, Vector(backoffServiceAuthority))
+      assertEquals(
+        gaps(failedRequests.map(_.startedAt).take(10)),
+        Vector(250.millis, 500.millis, 1.second, 2.seconds, 4.seconds, 8.seconds, 16.seconds, 30.seconds, 30.seconds),
+      )
+      assertEquals(retryWarnings(logged).map(_.throwOpt), failedRequests.as(scriptedFailure.some))
+    }
+  }
+
+  test("the backoff resets after a successful lookup") {
+    val program =
+      scriptedConsul(Vector(answers, failsImmediately, failsImmediately, failsImmediately, answers)).flatMap { case (client, requests) =>
+        withAlg(client) {
+          _.authoritiesForService(backoffServiceName).use(_ => IO.sleep(10.seconds) >> requests)
+        }
+      }
+
+    TestControl.executeEmbed(program).map { case (requests, _) =>
+      val successIndex = 4
+      assert(requests(successIndex).answered)
+      assertEquals(requests(successIndex + 1).startedAt, requests(successIndex).startedAt) // success adds no delay
+      assertEquals(requests(successIndex + 2).startedAt - requests(successIndex + 1).startedAt, 250.millis)
+    }
+  }
+
+  test("until a lookup succeeds, retries are at most a second apart, so a cold request unblocks soon after Consul recovers") {
+    val program =
+      scriptedConsul(Vector.fill(8)(failsImmediately) :+ answers).flatMap { case (client, requests) =>
+        withAlg(client) {
+          _.authoritiesForService(backoffServiceName).use { getter =>
+            (IO.monotonic, getter, requests).tupled
+          }
+        }
+      }
+
+    TestControl.executeEmbed(program).map { case ((availableAt, served, requests), _) =>
+      val firstSuccessIndex = 8
+      assertEquals(
+        gaps(requests.take(firstSuccessIndex + 1).map(_.startedAt)),
+        Vector(250.millis, 500.millis, 1.second, 1.second, 1.second, 1.second, 1.second, 1.second),
+      )
+      assert(requests(firstSuccessIndex).answered)
+      assertEquals(availableAt, requests(firstSuccessIndex).startedAt)
+      assertEquals(served, Vector(backoffServiceAuthority))
+    }
+  }
+
+  test("while the last successful lookup found no instances, retries are at most a second apart") {
+    val program =
+      scriptedConsul(Vector(answersWithNoInstances)).flatMap { case (client, requests) =>
+        withAlg(client) {
+          _.authoritiesForService(backoffServiceName).use(_ => IO.sleep(10.seconds) >> requests)
+        }
+      }
+
+    TestControl.executeEmbed(program).map { case (requests, _) =>
+      assertEquals(
+        gaps(requests.drop(1).take(7).map(_.startedAt)),
+        Vector(250.millis, 500.millis, 1.second, 1.second, 1.second, 1.second),
+      )
+    }
+  }
+
+  test("a lookup that fails after running at least 30 seconds is retried immediately and resets the backoff") {
+    val program =
+      scriptedConsul(Vector(answers) ++ Vector.fill(8)(FailsAfter(30.seconds))).flatMap { case (client, requests) =>
+        withAlg(client, longPollTimeout = 60.seconds) {
+          _.authoritiesForService(backoffServiceName).use(_ => IO.sleep(400.seconds) >> requests)
+        }
+      }
+
+    TestControl.executeEmbed(program).map { case (requests, _) =>
+      val slowFailureStarts = requests.slice(1, 9).map(_.startedAt)
+      val firstFastFailureIndex = 9
+      assertEquals(gaps(slowFailureStarts), Vector.fill(7)(30.seconds))
+      assertEquals(requests(firstFastFailureIndex).startedAt - slowFailureStarts.last, 30.seconds)
+      assertEquals(
+        gaps(requests.slice(firstFastFailureIndex, firstFastFailureIndex + 3).map(_.startedAt)),
+        Vector(250.millis, 500.millis),
+      )
+    }
+  }
+
+  test("after a lookup that fails slowly, the retry waits only what's left of the delay since the lookup started") {
+    val program =
+      scriptedConsul(Vector(answers) ++ Vector.fill(10)(FailsAfter(5.seconds))).flatMap { case (client, requests) =>
+        withAlg(client) {
+          _.authoritiesForService(backoffServiceName).use(_ => IO.sleep(150.seconds) >> requests)
+        }
+      }
+
+    TestControl.executeEmbed(program).map { case (requests, _) =>
+      assertEquals(
+        gaps(requests.slice(1, 11).map(_.startedAt)),
+        Vector(5.seconds, 5.seconds, 5.seconds, 5.seconds, 5.seconds, 8.seconds, 16.seconds, 30.seconds, 30.seconds),
+      )
+    }
+  }
+
+  test("a lookup that hits the client-side timeout in under 30 seconds waits only what's left of the delay") {
+    val program =
+      scriptedConsul(Vector(answers) ++ Vector.fill(10)(NeverAnswers)).flatMap { case (client, requests) =>
+        withAlg(client, longPollTimeout = 5.seconds) {
+          _.authoritiesForService(backoffServiceName).use(_ => IO.sleep(150.seconds) >> requests)
+        }
+      }
+
+    TestControl.executeEmbed(program).map { case (requests, _) =>
+      val timeout = clientSideTimeout(5.seconds) // 6.3125 s
+      assertEquals(
+        gaps(requests.slice(1, 11).map(_.startedAt)),
+        Vector(timeout, timeout, timeout, timeout, timeout, 8.seconds, 16.seconds, 30.seconds, 30.seconds),
+      )
+    }
+  }
+
+  test("a lookup that hits the client-side timeout after at least 30 seconds is retried immediately") {
+    val program =
+      scriptedConsul(Vector(answers) ++ Vector.fill(8)(NeverAnswers)).flatMap { case (client, requests) =>
+        withAlg(client, longPollTimeout = 60.seconds) {
+          _.authoritiesForService(backoffServiceName).use(_ => IO.sleep(600.seconds) >> requests)
+        }
+      }
+
+    TestControl.executeEmbed(program).map { case (requests, _) =>
+      assertEquals(gaps(requests.slice(1, 9).map(_.startedAt)), Vector.fill(7)(clientSideTimeout(60.seconds))) // 64.75 s
+    }
+  }
+
+  test("a failure to start a lookup's span is logged and retried with backoff") {
+    val program =
+      scriptedConsul(Vector(answers)).flatMap { case (client, requests) =>
+        withAlg(client, entryPoint = entryPointThatCannotStartSpans.some) {
+          _.authoritiesForService(backoffServiceName).use_.timeoutTo(5.seconds, IO.unit) >> requests
+        }
+      }
+
+    TestControl.executeEmbed(program).map { case (requests, logged) =>
+      assertEquals(requests, Vector.empty[ScriptedRequest])
+      // attempts at 0, 0.25, 0.75, 1.75, 2.75, 3.75, and 4.75 s, with no instances known, so at most a second apart
+      assertEquals(retryWarnings(logged).map(_.throwOpt), Vector.fill(7)(spanStartFailure.some))
+    }
+  }
+
+  test("each attempt runs in its own root span") {
+    val program =
+      (scriptedConsul(Vector(failsImmediately, failsImmediately, failsImmediately, answers)), entryPointCountingRoots).tupled.flatMap {
+        case ((client, requests), (entryPoint, rootsStarted)) =>
+          withAlg(client, entryPoint = entryPoint.some) {
+            _.authoritiesForService(backoffServiceName).use(_ => IO.sleep(10.seconds) >> (requests, rootsStarted).tupled)
+          }
+      }
+
+    TestControl.executeEmbed(program).map { case ((requests, rootsStarted), _) =>
+      assert(requests.length > 4, requests)
+      assertEquals(rootsStarted, requests.length)
+    }
+  }
+
+  test("releasing the resource during a backoff sleep finalizes promptly") {
+    val program =
+      scriptedConsul(Vector(answers)).flatMap { case (client, requests) =>
+        withAlg(client) {
+          _.authoritiesForService(backoffServiceName).allocated.flatMap { case (_, release) =>
+            for {
+              _ <- IO.sleep(20.seconds) // the 7th failure was at 15.75 s, so its 16 s backoff sleep is in progress
+              before <- IO.monotonic
+              requestsBefore <- requests
+              _ <- IO(assertEquals(requestsBefore.length, 8)) // 1 success + 7 failures, the last at 15.75 s, so a 16 s backoff is in progress
+              _ <- release
+              after <- IO.monotonic
+              requestsAfter <- requests
+            } yield (after - before, requestsAfter.length - requestsBefore.length)
+          }
+        }
+      }
+
+    TestControl.executeEmbed(program).map { case ((releaseDuration, requestsDuringRelease), _) =>
+      assertEquals(releaseDuration, Duration.Zero)
+      assertEquals(requestsDuringRelease, 0)
+    }
+  }
+
+  test("releasing the resource while a lookup is in flight finalizes promptly") {
+    val program =
+      scriptedConsul(Vector(answers, NeverAnswers)).flatMap { case (client, requests) =>
+        withAlg(client, longPollTimeout = 60.seconds) {
+          _.authoritiesForService(backoffServiceName).allocated.flatMap { case (_, release) =>
+            for {
+              _ <- IO.sleep(10.seconds) // the second lookup started at 0 s and is still waiting on Consul
+              requestsBefore <- requests
+              _ <- IO(assertEquals(requestsBefore.length, 2))
+              before <- IO.monotonic
+              _ <- release
+              after <- IO.monotonic
+              requestsAfter <- requests
+            } yield (after - before, requestsAfter.length - requestsBefore.length)
+          }
+        }
+      }
+
+    TestControl.executeEmbed(program).map { case ((releaseDuration, requestsDuringRelease), _) =>
+      assertEquals(releaseDuration, Duration.Zero)
+      assertEquals(requestsDuringRelease, 0)
+    }
+  }
+}
+object ConsulServiceDiscoveryAlgSpec {
+  private sealed trait ScriptedOutcome
+  private final case class Answers(instances: Vector[ConsulApi.Service]) extends ScriptedOutcome
+  private final case class FailsAfter(duration: FiniteDuration) extends ScriptedOutcome
+  private case object NeverAnswers extends ScriptedOutcome
+  private val failsImmediately: ScriptedOutcome = FailsAfter(Duration.Zero)
+
+  private final case class ScriptedRequest(answered: Boolean, startedAt: FiniteDuration)
+
+  private val scriptedFailure = new java.io.IOException("simulated Consul failure")
+
+  /** An `EntryPoint` whose root spans are no-ops, with an effect that counts how many roots were started. */
+  private val entryPointCountingRoots: IO[(EntryPoint[IO], IO[Int])] =
+    Ref[IO].of(0).map { rootsStarted =>
+      val entryPoint = new EntryPoint[IO] {
+        override def root(name: String, options: Span.Options): Resource[IO, Span[IO]] =
+          rootsStarted.update(_ + 1).as(Span.noop[IO]).toResource
+        override def continue(name: String, kernel: Kernel, options: Span.Options): Resource[IO, Span[IO]] =
+          Span.noop[IO].pure[Resource[IO, *]]
+        override def continueOrElseRoot(name: String, kernel: Kernel, options: Span.Options): Resource[IO, Span[IO]] =
+          root(name, options)
+      }
+
+      (entryPoint, rootsStarted.get)
+    }
+
+  private val spanStartFailure = new RuntimeException("simulated failure to start a span")
+  private val entryPointThatCannotStartSpans: EntryPoint[IO] = new EntryPoint[IO] {
+    private val cannotStart: Resource[IO, Span[IO]] = spanStartFailure.raiseError[Resource[IO, *], Span[IO]]
+
+    override def root(name: String, options: Span.Options): Resource[IO, Span[IO]] = cannotStart
+    override def continue(name: String, kernel: Kernel, options: Span.Options): Resource[IO, Span[IO]] = cannotStart
+    override def continueOrElseRoot(name: String, kernel: Kernel, options: Span.Options): Resource[IO, Span[IO]] = cannotStart
   }
 }
 
