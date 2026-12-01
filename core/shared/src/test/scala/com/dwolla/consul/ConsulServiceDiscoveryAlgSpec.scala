@@ -134,6 +134,114 @@ class ConsulServiceDiscoveryAlgSpec
         }
     }
   }
+
+  private val backoffServiceName = ServiceName("backoff-test-service")
+  private val backoffService =
+    ConsulApi.Service(
+      backoffServiceName,
+      IpAddress.fromString("10.0.0.1"),
+      IpAddress.fromString("10.0.0.2").get,
+      Port.fromInt(8080).get,
+      isHealthy = true,
+    )
+  private val backoffServiceAuthority =
+    Uri.Authority(None, Host.fromIpAddress(IpAddress.fromString("10.0.0.1").get), 8080.some)
+
+  /** A Consul stub whose Nth request succeeds if `outcomes(N)` is true, and fails immediately otherwise.
+    * Requests beyond the script fail too, until `maxRequests`, after which they hang so that a missing
+    * backoff shows up as a failed assertion instead of an endless loop in simulated time.
+    */
+  private def scriptedConsul(outcomes: Vector[Boolean]): IO[(Client[IO], IO[Vector[(Boolean, FiniteDuration)]])] = {
+    val maxRequests = 100
+
+    Ref[IO].of(Vector.empty[(Boolean, FiniteDuration)]).map { requests =>
+      val app = HttpApp[IO] { _ =>
+        for {
+          now <- IO.monotonic
+          seen <- requests.get
+          succeed = outcomes.lift(seen.length).getOrElse(false)
+          _ <- requests.update(_ :+ (succeed -> now))
+          response <-
+            if (seen.length >= maxRequests) IO.never
+            else if (succeed) Response[IO](Status.Ok).withEntity(Vector(backoffService).asJson).pure[IO]
+            else IO.raiseError[Response[IO]](new java.io.IOException("simulated Consul failure"))
+        } yield response
+      }
+
+      (Client.fromHttpApp(app), requests.get)
+    }
+  }
+
+  private def withAlg[A](client: Client[IO])(f: ConsulServiceDiscoveryAlg[IO] => IO[A]): IO[A] =
+    Random.scalaUtilRandomSeedInt[IO](42).flatMap { implicit random =>
+      TestingLoggerFactory.ref[IO]().flatMap { implicit loggerFactory: TestingLoggerFactory[IO] =>
+        IO.local(Span.noop[IO]).flatMap { implicit ioLocal =>
+          ConsulServiceDiscoveryAlg(uri"/", 5.seconds, client).flatMap(f)
+        }
+      }
+    }
+
+  private def gaps(times: Vector[FiniteDuration]): Vector[FiniteDuration] =
+    times.zip(times.drop(1)).map { case (a, b) => b - a }
+
+  test("failed lookups are retried with exponential backoff capped at 30 seconds") {
+    val program =
+      scriptedConsul(Vector(true)).flatMap { case (client, requests) =>
+        withAlg(client) {
+          _.authoritiesForService(backoffServiceName).use { getter =>
+            IO.sleep(100.seconds) >> (getter, requests).tupled
+          }
+        }
+      }
+
+    TestControl.executeEmbed(program).map { case (served, requests) =>
+      assertEquals(served, Vector(backoffServiceAuthority))
+      assertEquals(
+        gaps(requests.collect { case (false, at) => at }.take(10)),
+        Vector(250.millis, 500.millis, 1.second, 2.seconds, 4.seconds, 8.seconds, 16.seconds, 30.seconds, 30.seconds),
+      )
+    }
+  }
+
+  test("the backoff resets after a successful lookup") {
+    val program =
+      scriptedConsul(Vector(true, false, false, false, true)).flatMap { case (client, requests) =>
+        withAlg(client) {
+          _.authoritiesForService(backoffServiceName).use(_ => IO.sleep(10.seconds) >> requests)
+        }
+      }
+
+    TestControl.executeEmbed(program).map { requests =>
+      val successIndex = 4
+      assertEquals(requests(successIndex)._1, true)
+      assertEquals(requests(successIndex + 1)._2, requests(successIndex)._2) // success adds no delay
+      assertEquals(requests(successIndex + 2)._2 - requests(successIndex + 1)._2, 250.millis)
+    }
+  }
+
+  test("releasing the resource during a backoff sleep finalizes promptly") {
+    val program =
+      scriptedConsul(Vector(true)).flatMap { case (client, requests) =>
+        withAlg(client) {
+          _.authoritiesForService(backoffServiceName).allocated.flatMap { case (_, release) =>
+            for {
+              _ <- IO.sleep(20.seconds) // 16 s backoff has elapsed, so the 30 s sleep is in progress
+              before <- IO.monotonic
+              requestsBefore <- requests
+              _ = assertEquals(requestsBefore.length, 8) // 1 success + 7 failures, the last at 15.75 s, so a 30 s backoff is in progress
+              _ <- release
+              after <- IO.monotonic
+              requestsAfter <- requests
+            } yield (after - before, requestsAfter.length - requestsBefore.length)
+          }
+        }
+      }
+
+    TestControl.executeEmbed(program).map { case (releaseDuration, requestsDuringRelease) =>
+      assertEquals(releaseDuration, Duration.Zero)
+      assertEquals(requestsDuringRelease, 0)
+    }
+  }
 }
 
 object ConsulApi {
