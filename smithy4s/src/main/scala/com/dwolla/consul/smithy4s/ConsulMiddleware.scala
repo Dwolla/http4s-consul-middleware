@@ -2,6 +2,7 @@ package com.dwolla.consul.smithy4s
 
 import cats.effect.syntax.all._
 import cats.effect._
+import cats.syntax.all._
 import com.dwolla.consul.smithy._
 import com.dwolla.consul.{ConsulServiceDiscoveryAlg, ConsulUriResolver}
 import org.http4s.Request
@@ -42,7 +43,7 @@ class ConsulMiddleware[F[_] : MonadCancelThrow](resolver: ConsulUriResolver[F]) 
     client => Client { (req: Request[F]) =>
       service.hints.get(Discoverable.tagInstance) match {
         case Some(Discoverable(ServiceName(serviceName))) if req.uri.authority.map(_.host.value).contains(serviceName) =>
-          resolver.resolve(req.uri.copy(scheme = Option(scheme"consul")))
+          resolver.resolve(req.uri.copy(scheme = scheme"consul".some))
             .toResource
             .map(req.withUri)
             .flatMap(client.run)
