@@ -8,6 +8,7 @@ import natchez.jaeger._
 import natchez.mtl._
 import org.typelevel.log4cats.LoggerFactory
 import org.typelevel.log4cats.slf4j.Slf4jFactory
+import org.typelevel.otel4s.trace.TracerProvider
 
 import java.net.URI
 
@@ -27,9 +28,10 @@ trait ConsulMiddlewareAppPlatform extends IOApp.Simple {
         ep.root("ConsulMiddlewareApp")
           .evalMap {
             implicit val loggerFactory: LoggerFactory[IO] = Slf4jFactory.create[IO]
+            implicit val tracerProvider: TracerProvider[IO] = TracerProvider.noop[IO]
 
             IO.local(_).flatMap { implicit l =>
-              new ConsulMiddlewareApp(ep).run
+              new ConsulMiddlewareApp[IO].run
             }
           }
       }
