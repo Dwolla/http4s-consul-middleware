@@ -5,7 +5,7 @@ import cats.effect.std.{Random, Supervisor}
 import cats.effect.syntax.all._
 import cats.effect._
 import cats.syntax.all._
-import cats.{Applicative, Monad, ~>}
+import cats.{Applicative, ~>}
 import com.dwolla.consul.ThirdPartyTypeCodecs._
 import fs2.Stream
 import fs2.concurrent.Signal
@@ -319,19 +319,7 @@ object ConsulServiceDiscoveryAlg {
       .renderString
 }
 
-@deprecated("no longer used since authorityForService semantics changed to block when no services are available", "v0.3.3")
-abstract class AbstractConsulServiceDiscoveryAlg[F[_] : Random : Monad] extends ConsulServiceDiscoveryAlg[F] {
-  override def authorityForService(serviceName: ServiceName): Resource[F, F[Uri.Authority]] =
-    authoritiesForService(serviceName)
-      .map { getCurrentValue =>
-        for {
-          services <- getCurrentValue
-          randomIndex <- Random[F].betweenInt(0, services.length)
-        } yield services(randomIndex)
-      }
-}
-
-object AnsiColorCodes {
+private[consul] object AnsiColorCodes {
   val red = "\u001b[31m"
   val reset = "\u001b[0m"
 }
