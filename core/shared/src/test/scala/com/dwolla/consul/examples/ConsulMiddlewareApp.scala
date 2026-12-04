@@ -3,13 +3,12 @@ package examples
 
 import cats.effect.{Trace => _, _}
 import cats.effect.std.Random
-import cats.mtl.Local
 import cats.syntax.all._
 import com.dwolla.consul.examples.ConsulMiddlewareApp.consulAwareClient
 import com.dwolla.consul.http4s.ConsulMiddleware
 import fs2.Stream
 import fs2.io.net.Network
-import natchez.{EntryPoint, Span, Trace}
+import natchez.Trace
 import org.http4s.Method.GET
 import org.http4s._
 import org.http4s.client.Client
@@ -17,11 +16,11 @@ import org.http4s.client.dsl.Http4sClientDsl
 import org.http4s.ember.client.EmberClientBuilder
 import org.http4s.syntax.all._
 import org.typelevel.log4cats.{Logger, LoggerFactory}
+import org.typelevel.otel4s.trace.TracerProvider
 
 import scala.concurrent.duration._
 
-class ConsulMiddlewareApp[F[_] : Async : LoggerFactory : Trace : Network](entryPoint: EntryPoint[F])
-                                                                         (implicit L: Local[F, Span[F]]) extends Http4sClientDsl[F] {
+class ConsulMiddlewareApp[F[_] : Async : LoggerFactory : Trace : Network : TracerProvider] extends Http4sClientDsl[F] {
   val exampleConsulUri: Uri = uri"consul://httpd/"
 
   def run: F[Unit] =
@@ -30,7 +29,7 @@ class ConsulMiddlewareApp[F[_] : Async : LoggerFactory : Trace : Network](entryP
         .create
         .flatMap { implicit logger: Logger[F] =>
           (for {
-            client <- Stream.resource(consulAwareClient(entryPoint))
+            client <- Stream.resource(consulAwareClient[F])
             _ <- Stream.repeatEval {
               client
                 .successful(GET(exampleConsulUri))
@@ -49,15 +48,13 @@ class ConsulMiddlewareApp[F[_] : Async : LoggerFactory : Trace : Network](entryP
 }
 
 object ConsulMiddlewareApp extends ConsulMiddlewareAppPlatform {
-  private[ConsulMiddlewareApp] def consulAwareClient[F[_] : Async : Random : LoggerFactory : Trace : Network](entryPoint: EntryPoint[F])
-                                                                                                             (implicit L: Local[F, Span[F]]): Resource[F, Client[F]] =
-    (consulServiceDiscoveryAlg[F](entryPoint), normalClient[F])
+  private[ConsulMiddlewareApp] def consulAwareClient[F[_] : Async : Random : LoggerFactory : Trace : Network : TracerProvider]: Resource[F, Client[F]] =
+    (consulServiceDiscoveryAlg[F], normalClient[F])
       .parMapN(ConsulMiddleware(_)(_))
       .flatten
 
-  private def consulServiceDiscoveryAlg[F[_] : Async : Random : LoggerFactory : Network](entryPoint: EntryPoint[F])
-                                                                                        (implicit L: Local[F, Span[F]]): Resource[F, ConsulServiceDiscoveryAlg[F]] =
-    longPollClient[F].evalMap(ConsulServiceDiscoveryAlg(uri"http://localhost:8500", 1.minute, _, entryPoint))
+  private def consulServiceDiscoveryAlg[F[_] : Async : Random : LoggerFactory : Network : TracerProvider]: Resource[F, ConsulServiceDiscoveryAlg[F]] =
+    longPollClient[F].evalMap(ConsulServiceDiscoveryAlg(uri"http://localhost:8500", 1.minute, _))
 
   private def longPollClient[F[_] : Async : Network]: Resource[F, Client[F]] = clientWithTimeout(75.seconds)
 
