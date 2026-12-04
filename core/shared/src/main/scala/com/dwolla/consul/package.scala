@@ -7,6 +7,7 @@ import org.http4s.Header.Single
 import org.http4s.QueryParamDecoder.fromUnsafeCast
 import org.http4s._
 import org.typelevel.ci._
+import org.typelevel.otel4s.{Attribute, AttributeKey}
 
 import scala.concurrent.duration._
 import scala.util.matching.Regex
@@ -23,10 +24,14 @@ package consul {
   }
 
   object ServiceName {
+    private val serviceNameKey: AttributeKey[String] = AttributeKey[String]("consul.service.name")
+
     implicit val serviceNameSegmentEncoder: Uri.Path.SegmentEncoder[ServiceName] = Uri.Path.SegmentEncoder[String].contramap(_.value)
 
     implicit val serviceNameEncoder: Encoder[ServiceName] = Encoder[String].contramap(_.value)
     implicit val serviceNameTraceableValue: TraceableValue[ServiceName] = TraceableValue.stringToTraceValue.contramap(_.value)
+    implicit val serviceNameAttribute: Attribute.From[ServiceName, String] = _.value
+    implicit val serviceNameAttributeMake: Attribute.Make[ServiceName, String] = Attribute.Make.const(serviceNameKey)
   }
 
   /* The Consul documentation (https://developer.hashicorp.com/consul/api-docs/features/blocking#implementation-details) says
@@ -52,6 +57,8 @@ package consul {
     implicit val consulIndexQueryParamEncoder: QueryParamEncoder[ConsulIndex] = QueryParamEncoder[Long].contramap(_.value)
     implicit val consulIndexQueryParamDecoder: QueryParamDecoder[ConsulIndex] = QueryParamDecoder[Long].map(ConsulIndex(_))
     implicit val consulIndexTraceableValue: TraceableValue[ConsulIndex] = TraceableValue.longToTraceValue.contramap(_.value)
+    // no Attribute.Make: an index has no single conventional key, so callers choose one
+    implicit val consulIndexAttribute: Attribute.From[ConsulIndex, Long] = _.value
     implicit val consulIndexOrdering: Order[ConsulIndex] = Order.by(_.value)
   }
 
@@ -60,6 +67,7 @@ package consul {
   }
 
   object WaitPeriod {
+    private val waitSecondsKey: AttributeKey[Long] = AttributeKey[Long]("consul.wait.seconds")
     private val regex: Regex = """(?<value>\d+)(?<unit>[sm])""".r
     implicit val waitQueryParam: QueryParam[WaitPeriod] = QueryParam.fromKey("wait")
     implicit val waitQueryParamEncoder: QueryParamEncoder[WaitPeriod] = QueryParamEncoder[String].contramap(d => s"${d.value.toSeconds}s")
@@ -73,5 +81,7 @@ package consul {
       }}("WaitPeriod")
     implicit val waitPeriodTraceableValue: TraceableValue[WaitPeriod] =
       TraceableValue.stringToTraceValue.contramap(wp => s"${wp.value.toMillis} ms")
+    implicit val waitPeriodSecondsAttribute: Attribute.From[WaitPeriod, Long] = _.value.toSeconds
+    implicit val waitPeriodAttributeMake: Attribute.Make[WaitPeriod, Long] = Attribute.Make.const(waitSecondsKey)
   }
 }
