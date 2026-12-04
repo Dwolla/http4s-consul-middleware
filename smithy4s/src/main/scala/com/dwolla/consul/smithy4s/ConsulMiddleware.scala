@@ -1,14 +1,14 @@
 package com.dwolla.consul.smithy4s
 
 import cats.effect.syntax.all._
-import cats.effect.{Trace => _, _}
+import cats.effect._
 import com.dwolla.consul.smithy._
 import com.dwolla.consul.{ConsulServiceDiscoveryAlg, ConsulUriResolver}
-import natchez.Trace
 import org.http4s.Request
 import org.http4s.client.Client
 import org.http4s.syntax.all._
 import org.typelevel.log4cats.LoggerFactory
+import org.typelevel.otel4s.trace.TracerProvider
 import smithy4s.{Endpoint, Service}
 
 /**
@@ -62,7 +62,7 @@ object ConsulMiddleware {
    *
    * @param consulServiceDiscoveryAlg [[ConsulServiceDiscoveryAlg]] used to build a [[ConsulUriResolver]]
    */
-  def apply[F[_] : Temporal : LoggerFactory : Trace](consulServiceDiscoveryAlg: ConsulServiceDiscoveryAlg[F]): Resource[F, ConsulMiddleware[F]] =
+  def apply[F[_] : Temporal : LoggerFactory : TracerProvider](consulServiceDiscoveryAlg: ConsulServiceDiscoveryAlg[F]): Resource[F, ConsulMiddleware[F]] =
     ConsulUriResolver(consulServiceDiscoveryAlg)
       .map(new ConsulMiddleware(_))
 }
