@@ -1,21 +1,13 @@
 import org.typelevel.sbt.gha.MatrixExclude
 
-ThisBuild / crossScalaVersions := Seq("3.3.8", "2.13.18", "2.12.21")
+ThisBuild / crossScalaVersions := Seq("3.3.8", "2.13.18")
 ThisBuild / scalaVersion := (ThisBuild / crossScalaVersions).value.head
 ThisBuild / githubWorkflowBuildMatrixExclusions := Seq(
-  MatrixExclude(Map(
-    "scala" -> "2.12",
-    "project" -> "rootJS",
-  )),
   // smithy4s publishes Scala Native artifacts for Scala 3 only, and sbt's `++ 2.x` leaves those
   // Scala 3-only projects in rootNative, so they fail to resolve against the switched core project.
-  // The core Native project gets its own 2.13 and 2.12 cells instead (see the matrix additions below).
+  // The core Native project gets its own 2.13 cell instead (see the matrix additions below).
   MatrixExclude(Map(
     "scala" -> "2.13",
-    "project" -> "rootNative",
-  )),
-  MatrixExclude(Map(
-    "scala" -> "2.12",
     "project" -> "rootNative",
   )),
   // rootNative already covers the core Native project on Scala 3
@@ -44,7 +36,7 @@ ThisBuild / githubWorkflowJavaVersions := Seq(JavaSpec.temurin("17"))
 // clang 15, and every clang on the ubuntu-24.04 image is 16 or newer.
 ThisBuild / githubWorkflowOSes := Seq("ubuntu-24.04")
 ThisBuild / tlCiReleaseBranches := Seq("main")
-ThisBuild / tlBaseVersion := "0.3"
+ThisBuild / tlBaseVersion := "1.0"
 ThisBuild / mergifyStewardConfig ~= { _.map {
   _.withAuthor("dwolla-oss-scala-steward[bot]")
     .withMergeMinors(true)
@@ -54,6 +46,8 @@ ThisBuild / mergifySuccessConditions += MergifyCondition.Custom("#approved-revie
 lazy val log4catsVersion = "2.8.0"
 lazy val http4sVersion = "0.23.38"
 lazy val munitVersion = "1.3.6"
+lazy val otel4sVersion = "1.1.0"
+lazy val otel4sSdkVersion = "0.19.4"
 
 // Scala Native adds its compiler plugin with -Xplugin, which Scala 3's scaladoc ignores but warns about.
 // Scala 2's scaladoc typechecks with the compiler plugins (e.g. kind-projector), so they stay there.
@@ -73,9 +67,13 @@ lazy val root = tlCrossRootProject.aggregate(
 lazy val `http4s-consul-middleware` = crossProject(JSPlatform, JVMPlatform, NativePlatform)
   .crossType(CrossType.Full)
   .in(file("core"))
+  .enablePlugins(BuildInfoPlugin)
   .settings(
     description := "http4s middleware to discover the host and port for an HTTP request using Consul",
-    tlVersionIntroduced := Map("3" -> "0.3.1", "2.12" -> "0.0.1", "2.13" -> "0.0.1"),
+    buildInfoKeys := Seq[BuildInfoKey](version),
+    buildInfoPackage := "com.dwolla.consul",
+    buildInfoOptions += BuildInfoOption.PackagePrivate,
+    tlVersionIntroduced := Map("3" -> "0.3.1", "2.13" -> "0.0.1"),
     scalacOptions ++= SuppressKindPolymorphicInferAnyOn213(scalaVersion.value),
     libraryDependencies ++= {
       Seq(
@@ -90,6 +88,9 @@ lazy val `http4s-consul-middleware` = crossProject(JSPlatform, JVMPlatform, Nati
         "org.tpolecat" %%% "natchez-core" % "0.3.10",
         "org.tpolecat" %%% "natchez-mtl" % "0.3.10",
         "org.tpolecat" %%% "natchez-noop" % "0.3.10",
+        "org.typelevel" %%% "otel4s-core-trace" % otel4sVersion,
+        "org.typelevel" %%% "otel4s-semconv" % otel4sVersion,
+        "org.typelevel" %%% "otel4s-sdk-trace-testkit" % otel4sSdkVersion % Test,
         "org.typelevel" %%% "log4cats-noop" % log4catsVersion % Test,
         "org.typelevel" %%% "log4cats-testing" % log4catsVersion % Test,
         "org.http4s" %%% "http4s-ember-client" % http4sVersion % Test,
@@ -113,7 +114,7 @@ lazy val `http4s-consul-middleware` = crossProject(JSPlatform, JVMPlatform, Nati
   )
   .nativeSettings(
     libraryDependencies += "io.monix" %%% "newtypes-core" % "1.0.0",
-    tlVersionIntroduced := Map("3" -> "0.3.8", "2.12" -> "0.3.8", "2.13" -> "0.3.8"),
+    tlVersionIntroduced := Map("3" -> "0.3.8", "2.13" -> "0.3.8"),
     dropCompilerPluginsFromScala3Doc,
   )
   .jvmSettings(
@@ -140,7 +141,7 @@ lazy val `consul-discoverable-smithy-spec` = project
       },
     resolvers += Resolver.mavenLocal,
     libraryDependencies += "software.amazon.smithy" % "smithy-model" % "1.74.0",
-    tlVersionIntroduced := Map("3" -> "0.3.4", "2.12" -> "0.3.4", "2.13" -> "0.3.4"),
+    tlVersionIntroduced := Map("3" -> "0.3.4", "2.13" -> "0.3.4"),
   )
 
 lazy val `smithy4s-consul-middleware` = crossProject(JSPlatform, JVMPlatform, NativePlatform)
@@ -149,7 +150,7 @@ lazy val `smithy4s-consul-middleware` = crossProject(JSPlatform, JVMPlatform, Na
   .configure(_.dependsOn(`consul-discoverable-smithy-spec`))
   .settings(
     description := "smithy4s middleware to rewrite URLs back to the consul://{service} format expected by http4s-consul-middleware",
-    tlVersionIntroduced := Map("3" -> "0.3.2", "2.12" -> "0.3.2", "2.13" -> "0.3.2"),
+    tlVersionIntroduced := Map("3" -> "0.3.2", "2.13" -> "0.3.2"),
     libraryDependencies ++= Seq(
       "org.http4s" %%% "http4s-client" % http4sVersion,
       "com.disneystreaming.smithy4s" %%% "smithy4s-core" % smithy4sVersion.value,
@@ -158,8 +159,6 @@ lazy val `smithy4s-consul-middleware` = crossProject(JSPlatform, JVMPlatform, Na
   )
   .jsSettings(
     scalaJSLinkerConfig ~= (_.withModuleKind(ModuleKind.CommonJSModule)),
-    crossScalaVersions := (ThisBuild / crossScalaVersions).value.filterNot(_.startsWith("2.12")),
-    scalaVersion := crossScalaVersions.value.head,
   )
   .nativeSettings(
     // smithy4s publishes Scala Native artifacts for Scala 3 only
@@ -189,7 +188,7 @@ lazy val `smithy4s-consul-middleware-tests` = crossProject(JSPlatform, JVMPlatfo
     },
     libraryDependencies ++= {
       (scalaBinaryVersion.value) match {
-        case "2.12" | "2.13" =>
+        case "2.13" =>
           Seq("org.scala-lang" % "scala-compiler" % scalaVersion.value % Test)
         case _ =>
           Nil
@@ -202,8 +201,6 @@ lazy val `smithy4s-consul-middleware-tests` = crossProject(JSPlatform, JVMPlatfo
   )
   .jsSettings(
     scalaJSLinkerConfig ~= (_.withModuleKind(ModuleKind.CommonJSModule)),
-    crossScalaVersions := (ThisBuild / crossScalaVersions).value.filterNot(_.startsWith("2.12")),
-    scalaVersion := crossScalaVersions.value.head,
   )
   .nativeSettings(
     // smithy4s publishes Scala Native artifacts for Scala 3 only
