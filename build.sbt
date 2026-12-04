@@ -46,6 +46,7 @@ ThisBuild / mergifySuccessConditions += MergifyCondition.Custom("#approved-revie
 lazy val log4catsVersion = "2.8.0"
 lazy val http4sVersion = "0.23.38"
 lazy val munitVersion = "1.3.6"
+lazy val catsEffectVersion = "3.7.1"
 lazy val otel4sVersion = "1.1.0"
 lazy val otel4sSdkVersion = "0.19.4"
 
@@ -83,14 +84,12 @@ lazy val `http4s-consul-middleware` = crossProject(JSPlatform, JVMPlatform, Nati
         "org.typelevel" %%% "log4cats-core" % log4catsVersion,
         "org.typelevel" %%% "keypool" % "0.4.11",
         "org.typelevel" %%% "case-insensitive" % "1.5.0",
-        "org.typelevel" %%% "cats-effect" % "3.7.1",
-        "org.typelevel" %%% "cats-mtl" % "1.7.0",
-        "org.tpolecat" %%% "natchez-core" % "0.3.10",
-        "org.tpolecat" %%% "natchez-mtl" % "0.3.10",
-        "org.tpolecat" %%% "natchez-noop" % "0.3.10",
+        "org.typelevel" %%% "cats-effect" % catsEffectVersion,
         "org.typelevel" %%% "otel4s-core-trace" % otel4sVersion,
         "org.typelevel" %%% "otel4s-semconv" % otel4sVersion,
         "org.typelevel" %%% "otel4s-sdk-trace-testkit" % otel4sSdkVersion % Test,
+        "org.typelevel" %%% "otel4s-sdk" % otel4sSdkVersion % Test,
+        "org.typelevel" %%% "otel4s-sdk-exporter" % otel4sSdkVersion % Test,
         "org.typelevel" %%% "log4cats-noop" % log4catsVersion % Test,
         "org.typelevel" %%% "log4cats-testing" % log4catsVersion % Test,
         "org.http4s" %%% "http4s-ember-client" % http4sVersion % Test,
@@ -110,14 +109,8 @@ lazy val `http4s-consul-middleware` = crossProject(JSPlatform, JVMPlatform, Nati
     tlVersionIntroduced := Map("3" -> "0.3.8", "2.13" -> "0.3.8"),
     dropCompilerPluginsFromScala3Doc,
   )
-  .jvmSettings(
-    libraryDependencies ++= Seq(
-      "org.tpolecat" %%% "natchez-jaeger" % "0.3.10" % Test,
-    )
-  )
   .jsSettings(
     libraryDependencies ++= Seq(
-      "org.tpolecat" %%% "natchez-noop" % "0.3.10" % Test,
       "io.github.cquiroz" %%% "scala-java-time" % "2.7.0" % Test,
       "io.github.cquiroz" %%% "scala-java-time-tzdb" % "2.7.0" % Test,
     )
@@ -177,6 +170,9 @@ lazy val `smithy4s-consul-middleware-tests` = crossProject(JSPlatform, JVMPlatfo
         "org.typelevel" %%% "scalacheck-effect-munit" % "2.1.0" % Test,
         "org.http4s" %%% "http4s-dsl" % http4sVersion % Test,
         "com.comcast" %%% "ip4s-test-kit" % "3.8.0" % Test,
+        "org.typelevel" %%% "cats-effect-testkit" % catsEffectVersion % Test,
+        "org.typelevel" %%% "otel4s-sdk-trace-testkit" % otel4sSdkVersion % Test,
+        "org.typelevel" %%% "log4cats-noop" % log4catsVersion % Test,
       )
     },
     libraryDependencies ++= {

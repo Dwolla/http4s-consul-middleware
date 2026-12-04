@@ -2,47 +2,63 @@ package com.dwolla.consul
 package examples
 
 import cats.effect._
-import cats.effect.std.Random
+import cats.effect.std.{Console, Random}
+import cats.effect.syntax.all._
 import cats.syntax.all._
 import fs2.Stream
+// Compression[IO] for the OTLP exporter: Scala.js has no instance outside fs2-io's implicits
+import fs2.io.compression._
 import fs2.io.net.Network
 import org.http4s.client.dsl.Http4sClientDsl
 import org.http4s.ember.client.EmberClientBuilder
 import org.http4s.syntax.all._
-import org.typelevel.log4cats.{Logger, LoggerFactory}
+import org.typelevel.log4cats.noop.NoOpFactory
+import org.typelevel.log4cats.LoggerFactory
+import org.typelevel.otel4s.sdk.OpenTelemetrySdk
+import org.typelevel.otel4s.sdk.exporter.otlp.autoconfigure.OtlpExportersAutoConfigure
 import org.typelevel.otel4s.trace.TracerProvider
 
 import scala.concurrent.duration._
 
-class ConsulServiceDiscoveryAlgApp[F[_] : Async : LoggerFactory : Network : TracerProvider] extends Http4sClientDsl[F] {
-  private implicit def loggerR(implicit L: Logger[F]): Logger[Resource[F, *]] = Logger[F].mapK(Resource.liftK)
-
+class ConsulServiceDiscoveryAlgApp[F[_] : Async : Console : LoggerFactory : Network : TracerProvider] extends Http4sClientDsl[F] {
   private val serviceName = ServiceName("httpd")
 
   def run: F[Unit] =
     Random.scalaUtilRandom[F].flatMap { implicit random =>
-      LoggerFactory[F].create.flatMap { implicit logger =>
-        Stream.resource {
-          EmberClientBuilder
-            .default[F]
-            .build
-            .evalMap(ConsulServiceDiscoveryAlg(uri"http://localhost:8500", 1.minute, _))
-        }
-          .flatMap { alg =>
-            Stream
-              .resource(Logger[Resource[F, *]].info(s"🔭 checking service ${serviceName.value}") >> alg.authoritiesForService(serviceName))
-              .flatMap { s =>
-                Stream.eval(s)
-                  .repeatN(5)
-                  .metered(5.seconds)
-                  .changes
-              }
-          }
-          .evalMap(a => Logger[F].info(a.toString))
-          .compile
-          .drain
+      Stream.resource {
+        EmberClientBuilder
+          .default[F]
+          .build
+          .evalMap(ConsulServiceDiscoveryAlg(uri"http://localhost:8500", 1.minute, _))
       }
+        .flatMap { alg =>
+          Stream
+            .resource(Console[F].println(s"🔭 checking service ${serviceName.value}").toResource >> alg.authoritiesForService(serviceName))
+            .flatMap { s =>
+              Stream.eval(s)
+                .repeatN(5)
+                .metered(5.seconds)
+                .changes
+            }
+        }
+        .evalMap(a => Console[F].println(a.toString))
+        .compile
+        .drain
     }
 }
 
-object ConsulServiceDiscoveryAlgApp extends ConsulServiceDiscoveryAlgAppPlatform
+object ConsulServiceDiscoveryAlgApp extends IOApp.Simple {
+  private implicit val loggerFactory: LoggerFactory[IO] = NoOpFactory[IO]
+
+  override def run: IO[Unit] =
+    OpenTelemetrySdk
+      .autoConfigured[IO] {
+        // a default service name; OTEL_SERVICE_NAME or -Dotel.service.name still take precedence
+        _.addPropertiesLoader(Map("otel.service.name" -> "ConsulServiceDiscoveryAlgApp").pure[IO])
+          .addExportersConfigurer(OtlpExportersAutoConfigure[IO])
+      }
+      .map(_.sdk.tracerProvider)
+      .use { implicit tracerProvider =>
+        new ConsulServiceDiscoveryAlgApp[IO].run
+      }
+}
