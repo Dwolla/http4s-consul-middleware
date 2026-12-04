@@ -2,7 +2,6 @@ package com.dwolla
 
 import cats._
 import io.circe.Encoder
-import natchez.TraceableValue
 import org.http4s.Header.Single
 import org.http4s.QueryParamDecoder.fromUnsafeCast
 import org.http4s._
@@ -29,7 +28,6 @@ package consul {
     implicit val serviceNameSegmentEncoder: Uri.Path.SegmentEncoder[ServiceName] = Uri.Path.SegmentEncoder[String].contramap(_.value)
 
     implicit val serviceNameEncoder: Encoder[ServiceName] = Encoder[String].contramap(_.value)
-    implicit val serviceNameTraceableValue: TraceableValue[ServiceName] = TraceableValue.stringToTraceValue.contramap(_.value)
     implicit val serviceNameAttribute: Attribute.From[ServiceName, String] = _.value
     implicit val serviceNameAttributeMake: Attribute.Make[ServiceName, String] = Attribute.Make.const(serviceNameKey)
   }
@@ -56,7 +54,6 @@ package consul {
     implicit val consulIndexQueryParam: QueryParam[ConsulIndex] = QueryParam.fromKey("index")
     implicit val consulIndexQueryParamEncoder: QueryParamEncoder[ConsulIndex] = QueryParamEncoder[Long].contramap(_.value)
     implicit val consulIndexQueryParamDecoder: QueryParamDecoder[ConsulIndex] = QueryParamDecoder[Long].map(ConsulIndex(_))
-    implicit val consulIndexTraceableValue: TraceableValue[ConsulIndex] = TraceableValue.longToTraceValue.contramap(_.value)
     // no Attribute.Make: an index has no single conventional key, so callers choose one
     implicit val consulIndexAttribute: Attribute.From[ConsulIndex, Long] = _.value
     implicit val consulIndexOrdering: Order[ConsulIndex] = Order.by(_.value)
@@ -79,8 +76,6 @@ package consul {
           WaitPeriod((value.toInt * 60).seconds)
         case other => throw new MatchError(other)
       }}("WaitPeriod")
-    implicit val waitPeriodTraceableValue: TraceableValue[WaitPeriod] =
-      TraceableValue.stringToTraceValue.contramap(wp => s"${wp.value.toMillis} ms")
     implicit val waitPeriodSecondsAttribute: Attribute.From[WaitPeriod, Long] = _.value.toSeconds
     implicit val waitPeriodAttributeMake: Attribute.Make[WaitPeriod, Long] = Attribute.Make.const(waitSecondsKey)
   }
