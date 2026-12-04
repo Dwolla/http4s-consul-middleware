@@ -18,19 +18,18 @@ import io.circe.{Encoder, Json}
 import fs2._
 import fs2.concurrent.SignallingRef
 import munit.{CatsEffectSuite, ScalaCheckEffectSuite}
-import natchez.Span
-import natchez.noop.NoopEntrypoint
 import org.http4s.Uri.Host
 import org.http4s._
 import org.http4s.circe._
 import org.http4s.client.Client
 import org.http4s.dsl.Http4sDsl
-import org.http4s.laws.discipline.arbitrary.http4sTestingArbitraryForUri
+import org.http4s.laws.discipline.arbitrary.{http4sTestingArbitraryForAuthority, http4sTestingArbitraryForUri}
 import org.http4s.syntax.all._
 import org.scalacheck.Arbitrary.arbitrary
 import org.scalacheck._
 import org.scalacheck.effect.PropF
 import org.typelevel.log4cats.testing.TestingLoggerFactory
+import org.typelevel.otel4s.trace.TracerProvider
 
 import scala.concurrent.duration._
 import scala.util
@@ -39,6 +38,8 @@ class ConsulServiceDiscoveryAlgSpec
   extends CatsEffectSuite
     with ScalaCheckEffectSuite
     with cats.effect.std.ArbitraryRandom {
+  private implicit val noopTracerProvider: TracerProvider[IO] = TracerProvider.noop[IO]
+
   test("Consul service lookup URI construction") {
     Prop.forAll { (consulBase: Uri,
                    serviceName: ServiceName,
@@ -61,6 +62,43 @@ class ConsulServiceDiscoveryAlgSpec
     }
   }
 
+  private val redactedUserInfo = Uri.UserInfo("REDACTED", "REDACTED".some)
+
+  private val genUserInfo: Gen[Uri.UserInfo] =
+    for {
+      username <- arbitrary[String]
+      password <- arbitrary[Option[String]]
+    } yield Uri.UserInfo(username, password)
+
+  test("redacting a URI without user info renders it unchanged") {
+    Prop.forAll { (uri: Uri) =>
+      val withoutUserInfo = uri.copy(authority = uri.authority.map(_.copy(userInfo = None)))
+
+      assertEquals(ConsulServiceDiscoveryAlg.redactedUriString(withoutUserInfo), withoutUserInfo.renderString)
+    }
+  }
+
+  test("redacting a URI without an authority renders it unchanged") {
+    Prop.forAll { (uri: Uri) =>
+      val withoutAuthority = uri.copy(authority = None)
+
+      assertEquals(ConsulServiceDiscoveryAlg.redactedUriString(withoutAuthority), withoutAuthority.renderString)
+    }
+  }
+
+  test("redacting a URI replaces any user info with REDACTED:REDACTED") {
+    Prop.forAll(arbitrary[Uri], arbitrary[Uri.Authority], genUserInfo) { (uri: Uri, authority: Uri.Authority, userInfo: Uri.UserInfo) =>
+      val withUserInfo = uri.copy(authority = authority.copy(userInfo = userInfo.some).some)
+      val redacted = uri.copy(authority = authority.copy(userInfo = redactedUserInfo.some).some)
+
+      assertEquals(ConsulServiceDiscoveryAlg.redactedUriString(withUserInfo), redacted.renderString)
+    }
+  }
+
+  test("redacting a URI redacts a username given without a password") {
+    assertEquals(ConsulServiceDiscoveryAlg.redactedUriString(uri"http://user@consul.example:8500/v1"), "http://REDACTED:REDACTED@consul.example:8500/v1")
+  }
+
   test("authoritiesForService returns the URIs for the service returned by Consul") {
     PropF.forAllF { (services: Vector[ConsulApi.Service],
                      randomInstance: Random[IO],
@@ -73,20 +111,18 @@ class ConsulServiceDiscoveryAlgSpec
             ConsulApi[IO](NonEmptyChain.of(services), 10.seconds)
               .map(consulApi => Client.fromHttpApp(consulApi.app))
               .use { http4sClient =>
-                IO.local(Span.noop[IO]).flatMap { implicit ioLocal =>
-                  for {
-                    alg <- ConsulServiceDiscoveryAlg(uri"/", 5.seconds, http4sClient)
-                    serviceName <- Random[IO].shuffleVector(services).map(_.headOption.map(_.name).getOrElse(ServiceName("missing")))
-                    output <- alg.authoritiesForService(serviceName).use(_.delayBy(10.millis)) // delay a bit to make sure the background request is also made
-                    expected = services.collect {
-                      case ConsulApi.Service(`serviceName`, Some(host), _, port, true) =>
-                        Uri.Authority(None, Host.fromIpAddress(host), port.value.some)
-                      case ConsulApi.Service(`serviceName`, None, host, port, true) =>
-                        Uri.Authority(None, Host.fromIpAddress(host), port.value.some)
-                    }
-                  } yield {
-                    assertEquals(output, expected)
+                for {
+                  alg <- ConsulServiceDiscoveryAlg(uri"/", 5.seconds, http4sClient)
+                  serviceName <- Random[IO].shuffleVector(services).map(_.headOption.map(_.name).getOrElse(ServiceName("missing")))
+                  output <- alg.authoritiesForService(serviceName).use(_.delayBy(10.millis)) // delay a bit to make sure the background request is also made
+                  expected = services.collect {
+                    case ConsulApi.Service(`serviceName`, Some(host), _, port, true) =>
+                      Uri.Authority(None, Host.fromIpAddress(host), port.value.some)
+                    case ConsulApi.Service(`serviceName`, None, host, port, true) =>
+                      Uri.Authority(None, Host.fromIpAddress(host), port.value.some)
                   }
+                } yield {
+                  assertEquals(output, expected)
                 }
               }
           }
@@ -97,7 +133,6 @@ class ConsulServiceDiscoveryAlgSpec
 
   test("authorityForService returns a randomly selected instance, and blocks when no instances are available") {
     val forceHealthy = true.some
-    val entryPoint = NoopEntrypoint[IO]()
 
     PropF.forAllF { (serviceName: ServiceName,
                      serviceProgressionGenerator: ServiceProgression,
@@ -110,15 +145,10 @@ class ConsulServiceDiscoveryAlgSpec
       val program =
         TestingLoggerFactory.ref[IO]()
           .flatMap { implicit loggerFactory: TestingLoggerFactory[IO] =>
-            entryPoint
-              .root("authorityForService returns a randomly selected instance, and blocks when no instances are available")
-              .evalMap(IO.local)
-              .flatMap { implicit ioLocal =>
-                ConsulApi[IO](serviceProgression, stateChangeRate = 10.seconds)
-                  .map(consulApi => Client.fromHttpApp(consulApi.app))
-                  .evalMap(ConsulServiceDiscoveryAlg(uri"/", longPollTimeout = 5.seconds, _, entryPoint))
-                  .flatMap(_.authorityForService(serviceName))
-              }
+            ConsulApi[IO](serviceProgression, stateChangeRate = 10.seconds)
+              .map(consulApi => Client.fromHttpApp(consulApi.app))
+              .evalMap(ConsulServiceDiscoveryAlg(uri"/", longPollTimeout = 5.seconds, _))
+              .flatMap(_.authorityForService(serviceName))
               .use { getRandomAuthority =>
                 serviceProgression.traverse(_ => getRandomAuthority)
               }
@@ -147,37 +177,13 @@ class ConsulServiceDiscoveryAlgSpec
   private val backoffServiceAuthority =
     Uri.Authority(None, Host.fromIpAddress(IpAddress.fromString("10.0.0.1").get), 8080.some)
 
-  /** A Consul stub whose Nth request succeeds if `outcomes(N)` is true, and fails immediately otherwise.
-    * Requests beyond the script fail too, until `maxRequests`, after which they hang so that a missing
-    * backoff shows up as a failed assertion instead of an endless loop in simulated time.
-    */
-  private def scriptedConsul(outcomes: Vector[Boolean]): IO[(Client[IO], IO[Vector[(Boolean, FiniteDuration)]])] = {
-    val maxRequests = 100
-
-    Ref[IO].of(Vector.empty[(Boolean, FiniteDuration)]).map { requests =>
-      val app = HttpApp[IO] { _ =>
-        for {
-          now <- IO.monotonic
-          seen <- requests.get
-          succeed = outcomes.lift(seen.length).getOrElse(false)
-          _ <- requests.update(_ :+ (succeed -> now))
-          response <-
-            if (seen.length >= maxRequests) IO.never
-            else if (succeed) Response[IO](Status.Ok).withEntity(Vector(backoffService).asJson).pure[IO]
-            else IO.raiseError[Response[IO]](new java.io.IOException("simulated Consul failure"))
-        } yield response
-      }
-
-      (Client.fromHttpApp(app), requests.get)
-    }
-  }
+  private def scriptedConsul(outcomes: Vector[Boolean]): IO[(Client[IO], IO[Vector[(Boolean, FiniteDuration)]])] =
+    ConsulApi.scripted(backoffService, outcomes)
 
   private def withAlg[A](client: Client[IO])(f: ConsulServiceDiscoveryAlg[IO] => IO[A]): IO[A] =
     Random.scalaUtilRandomSeedInt[IO](42).flatMap { implicit random =>
       TestingLoggerFactory.ref[IO]().flatMap { implicit loggerFactory: TestingLoggerFactory[IO] =>
-        IO.local(Span.noop[IO]).flatMap { implicit ioLocal =>
-          ConsulServiceDiscoveryAlg(uri"/", 5.seconds, client).flatMap(f)
-        }
+        ConsulServiceDiscoveryAlg(uri"/", 5.seconds, client).flatMap(f)
       }
     }
 
@@ -346,6 +352,33 @@ object ConsulApi {
             }.as(new ConsulApiImpl(ref))
           }
       }
+  }
+
+  /** A Consul stub whose Nth request returns `service` if `outcomes(N)` is true, and fails immediately otherwise.
+    * Requests beyond the script fail too, until `maxRequests`, after which they hang so that a missing
+    * backoff shows up as a failed assertion instead of an endless loop in simulated time.
+    *
+    * @return the client, and an effect reporting each request's outcome and the monotonic time it arrived
+    */
+  def scripted(service: Service, outcomes: Vector[Boolean]): IO[(Client[IO], IO[Vector[(Boolean, FiniteDuration)]])] = {
+    val maxRequests = 100
+
+    Ref[IO].of(Vector.empty[(Boolean, FiniteDuration)]).map { requests =>
+      val app = HttpApp[IO] { _ =>
+        for {
+          now <- IO.monotonic
+          seen <- requests.get
+          succeed = outcomes.lift(seen.length).getOrElse(false)
+          _ <- requests.update(_ :+ (succeed -> now))
+          response <-
+            if (seen.length >= maxRequests) IO.never
+            else if (succeed) Response[IO](Status.Ok).withEntity(Vector(service).asJson).pure[IO]
+            else new java.io.IOException("simulated Consul failure").raiseError[IO, Response[IO]]
+        } yield response
+      }
+
+      (Client.fromHttpApp(app), requests.get)
+    }
   }
 
   def apply[F[_]] = new PartiallyAppliedConsulApi[F]()
