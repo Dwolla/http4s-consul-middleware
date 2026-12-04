@@ -106,14 +106,7 @@ lazy val `http4s-consul-middleware` = crossProject(JSPlatform, JVMPlatform, Nati
       else Seq.empty)
     },
   )
-  // newtypes-core is early-semver, so moving the JVM and JS artifacts past 0.2.x would cause
-  // eviction errors for downstream builds that still use 0.2.x. Its first Scala Native release
-  // is 0.3.0, and the native artifacts are new, so they can start on the current version.
-  .platformsSettings(JVMPlatform, JSPlatform)(
-    libraryDependencies += "io.monix" %%% "newtypes-core" % "0.2.3",
-  )
   .nativeSettings(
-    libraryDependencies += "io.monix" %%% "newtypes-core" % "1.0.0",
     tlVersionIntroduced := Map("3" -> "0.3.8", "2.13" -> "0.3.8"),
     dropCompilerPluginsFromScala3Doc,
   )
