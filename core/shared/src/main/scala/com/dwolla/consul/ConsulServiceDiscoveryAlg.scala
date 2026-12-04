@@ -137,7 +137,6 @@ private class ConsulServiceDiscoveryAlgImpl[F[_] : Temporal : Logger : Random : 
    * "A small random amount of additional `wait` time is added to the supplied maximum wait time
    * to spread out the wake up time of any concurrent requests. This adds up to `wait / 16` additional
    * time to the maximum duration."
-   ]
    */
   private val consulAdditionalRandomWaitTimeFactor: Double = 17.0/16.0
 
