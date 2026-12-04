@@ -338,7 +338,7 @@ object ConsulApi {
               Stream.emits(services.tail.toList)
                 .metered[F](stateChangeRate)
                 .zipWith(Stream.unfold(ConsulIndex(2L) /* start at 2 because this will be the first updated value */) { idx =>
-                  (idx, idx.increment).some
+                  (idx, ConsulIndex(idx.value + 1)).some
                 })((a, b) => a -> b)
                 .evalMap(ref.set)
                 .compile
