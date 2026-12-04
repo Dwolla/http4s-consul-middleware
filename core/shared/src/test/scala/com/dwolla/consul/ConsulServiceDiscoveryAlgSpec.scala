@@ -8,7 +8,7 @@ import cats.effect.syntax.all._
 import cats.effect.testkit.TestControl
 import cats.syntax.all._
 import com.comcast.ip4s.Arbitraries._
-import com.comcast.ip4s.{IpAddress, Port}
+import com.comcast.ip4s._
 import com.dwolla.consul.ConsulApi.Service._
 import com.dwolla.consul.ConsulApi.ServiceProgression
 import com.dwolla.consul.arbitraries._
@@ -32,7 +32,6 @@ import org.typelevel.log4cats.testing.TestingLoggerFactory
 import org.typelevel.otel4s.trace.TracerProvider
 
 import scala.concurrent.duration._
-import scala.util
 
 class ConsulServiceDiscoveryAlgSpec
   extends CatsEffectSuite
@@ -169,13 +168,13 @@ class ConsulServiceDiscoveryAlgSpec
   private val backoffService =
     ConsulApi.Service(
       backoffServiceName,
-      IpAddress.fromString("10.0.0.1"),
-      IpAddress.fromString("10.0.0.2").get,
-      Port.fromInt(8080).get,
+      ip"10.0.0.1".some,
+      ip"10.0.0.2",
+      port"8080",
       isHealthy = true,
     )
   private val backoffServiceAuthority =
-    Uri.Authority(None, Host.fromIpAddress(IpAddress.fromString("10.0.0.1").get), 8080.some)
+    Uri.Authority(None, Host.fromIpAddress(ip"10.0.0.1"), 8080.some)
 
   private def scriptedConsul(outcomes: Vector[Boolean]): IO[(Client[IO], IO[Vector[(Boolean, FiniteDuration)]])] =
     ConsulApi.scripted(backoffService, outcomes)
@@ -275,26 +274,32 @@ object ConsulApi {
       }
     }
 
+    /** Generates a random ordering of the indexes `0 until size`, by sorting them on generated keys. */
+    private def genPermutation(size: Int): Gen[Vector[Int]] =
+      Gen.listOfN(size, arbitrary[Long]).map(_.toVector.zipWithIndex.sortBy(_._1).map(_._2))
+
     val genServiceListThatMayContainTheGivenName: Gen[(ServiceName, Option[Boolean]) => Vector[Service]] =
       for {
         namedGen <- Gen.option(genService)
         otherServices <- Gen.listOf(arbService.arbitrary)
-        random <- arbitrary[Long].map(new util.Random(_))
+        permutation <- genPermutation(namedGen.toVector.length + otherServices.length)
       } yield { (serviceName: ServiceName, healthOverride: Option[Boolean]) =>
         val namedService: Option[Service] = namedGen.map(_(serviceName, healthOverride))
+        val services = namedService.toVector ++ otherServices
 
-        random.shuffle(namedService.foldl(Vector.newBuilder[Service])(_ += _).++=(otherServices).result())
+        permutation.map(services(_))
       }
 
     val genServiceListThatDoesContainTheGivenName: Gen[(ServiceName, Option[Boolean]) => Vector[Service]] =
       for {
         namedGen <- genService
         otherServices <- Gen.listOf(arbService.arbitrary)
-        random <- arbitrary[Long].map(new util.Random(_))
+        permutation <- genPermutation(1 + otherServices.length)
       } yield { (serviceName: ServiceName, healthOverride: Option[Boolean]) =>
         val namedService: Service = namedGen(serviceName, healthOverride)
+        val services = namedService +: otherServices.toVector
 
-        random.shuffle(Vector.newBuilder[Service].+=(namedService).++=(otherServices).result())
+        permutation.map(services(_))
       }
 
     val genServiceProgression: Gen[ServiceProgression] =
@@ -338,7 +343,7 @@ object ConsulApi {
                                                 E: Eq[G[ConsulApi.Service]],
                                               ): Resource[F, ConsulApi[F]] =
       Supervisor[F].flatMap { supervisor =>
-        Resource.eval(SignallingRef[F].of((services.head, ConsulIndex(1L))))
+        SignallingRef[F].of((services.head, ConsulIndex(1L))).toResource
           .evalMap { ref =>
             supervisor.supervise {
               Stream.emits(services.tail.toList)
