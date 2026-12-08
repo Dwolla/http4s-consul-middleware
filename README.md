@@ -16,53 +16,96 @@ constructing a second `Client[F]` with a much longer timeout.
 
 ```scala
 import cats.effect._, cats.syntax.all._, cats.effect.std._
+import com.dwolla.consul.ConsulServiceDiscoveryAlg
+import com.dwolla.consul.http4s.ConsulMiddleware
 import fs2.Stream
-import org.http4s._, org.http4s.Method.GET, org.http4s.client.Client, org.http4s.ember.client.EmberClientBuilder, org.http4s.syntax.all._, org.http4s.client.dsl.io._
-import org.typelevel.log4cats.Logger, org.typelevel.log4cats.slf4j.Slf4jLogger
+import fs2.io.net.Network
+import org.http4s.Method.GET, org.http4s.client.Client, org.http4s.ember.client.EmberClientBuilder, org.http4s.syntax.all._, org.http4s.client.dsl.io._
+import org.typelevel.log4cats.LoggerFactory
+import org.typelevel.log4cats.noop.NoOpFactory
+import org.typelevel.otel4s.trace.TracerProvider
 import scala.concurrent.duration._
-import com.dwolla.http4s.consul._
-import cats.effect.unsafe.implicits.global
 
-val exampleConsulUri = uri"consul://httpd/"
+object ConsulExample extends IOApp.Simple {
+  val exampleConsulUri = uri"consul://httpd/"
 
-def clientWithTimeout[F[_] : Async](timeout: FiniteDuration): Resource[F, Client[F]] =
-  EmberClientBuilder.default[F].withTimeout(timeout).build
+  def clientWithTimeout[F[_] : Async : Network](timeout: FiniteDuration): Resource[F, Client[F]] =
+    EmberClientBuilder.default[F].withTimeout(timeout).build
 
-def longPollClient[F[_] : Async]: Resource[F, Client[F]] = clientWithTimeout(10.minutes)
+  def longPollClient[F[_] : Async : Network]: Resource[F, Client[F]] = clientWithTimeout(10.minutes)
 
-def typicalClient[F[_] : Async]: Resource[F, Client[F]] = clientWithTimeout(20.seconds)
+  def typicalClient[F[_] : Async : Network]: Resource[F, Client[F]] = clientWithTimeout(20.seconds)
 
-def consulServiceDiscoveryAlg[F[_] : Async : Logger : Random]: Resource[F, ConsulServiceDiscoveryAlg[F]] =
-  longPollClient[F].map(ConsulServiceDiscoveryAlg(uri"http://localhost:8500", 1.minute, _))
+  def consulServiceDiscoveryAlg[F[_] : Async : Network : LoggerFactory : Random : TracerProvider]: Resource[F, ConsulServiceDiscoveryAlg[F]] =
+    longPollClient[F].evalMap(ConsulServiceDiscoveryAlg(uri"http://localhost:8500", 1.minute, _))
 
-def consulAwareClient[F[_] : Async : Logger : Random]: Resource[F, Client[F]] =
-  (consulServiceDiscoveryAlg[F], typicalClient[F])
-    .parMapN(ConsulMiddleware(_)(_))
-    .flatten
+  def consulAwareClient[F[_] : Async : Network : LoggerFactory : Random : TracerProvider]: Resource[F, Client[F]] =
+    (consulServiceDiscoveryAlg[F], typicalClient[F])
+      .parMapN(ConsulMiddleware(_)(_))
+      .flatten
 
-Random.scalaUtilRandom[IO].flatMap { implicit random =>
-  Slf4jLogger.create[IO].flatMap { implicit logger =>
-    // in a real app you'd probably want a real Trace implementation
-    import natchez.Trace.Implicits.noop
+  // in a real app you'd use a real LoggerFactory, such as log4cats-slf4j's Slf4jFactory
+  implicit val loggerFactory: LoggerFactory[IO] = NoOpFactory[IO]
 
-    Stream.resource(consulAwareClient[IO])
-      .flatMap { client =>
-        // make a GET call to consul://httpd/, every 2 seconds, until shut down
-        //
-        // if you change the state of the Consul cluster by registering
-        // or de-registering services named "httpd", you should see the
-        // requests going to different endpoints over time.
-        
-        Stream.repeatEval(client.successful(GET(exampleConsulUri))
-          .flatMap {
-            case true => Logger[IO].info("🔮 success")
-            case false => Logger[IO].info("🔮 failure")
-          })
-          .metered(2.seconds)
-      }
-      .compile
-      .drain
-  }
+  // in a real app you'd use a real TracerProvider, such as the one from an otel4s SDK built with
+  // OpenTelemetrySdk.autoConfigured (see otel4s's documentation, or the example apps in this repository's tests)
+  implicit val tracerProvider: TracerProvider[IO] = TracerProvider.noop[IO]
+
+  override def run: IO[Unit] =
+    Random.scalaUtilRandom[IO].flatMap { implicit random =>
+      Stream.resource(consulAwareClient[IO])
+        .flatMap { client =>
+          // make a GET call to consul://httpd/, every 2 seconds, until shut down
+          //
+          // if you change the state of the Consul cluster by registering
+          // or de-registering services named "httpd", you should see the
+          // requests going to different endpoints over time.
+
+          Stream.repeatEval(client.successful(GET(exampleConsulUri))
+            .flatMap {
+              case true => IO.println("success")
+              case false => IO.println("failure")
+            })
+            .metered(2.seconds)
+        }
+        .compile
+        .drain
+    }
 }
-  .unsafeRunSync()
 ```
+
+## Upgrading from 0.3
+
+1.0 replaces natchez with [otel4s](https://typelevel.org/otel4s/). It is a binary- and source-breaking release, and
+Scala 2.12 is no longer published (Scala 3 and 2.13 remain).
+
+- Every constructor (`ConsulServiceDiscoveryAlg`, `ConsulUriResolver`, `ConsulMiddleware`, and the smithy4s
+  `ConsulMiddleware`) now takes an implicit otel4s `TracerProvider[F]`. In 0.3, `ConsulServiceDiscoveryAlg` took an
+  explicit `entryPoint: EntryPoint[F]` argument and needed an implicit `Local[F, Span[F]]`, and the resolver and
+  middlewares needed a natchez `Trace[F]`. The `entryPoint` argument and the `Local` and `Trace` requirements are gone.
+  Pass `TracerProvider.noop` to turn tracing off. The library's spans use the instrumentation scope
+  `com.dwolla.consul` and the library's version.
+- 0.3's `ConsulServiceDiscoveryAlg` overload without an `EntryPoint` did not trace background lookups; in 1.0, given a
+  real `TracerProvider`, the background process records a root span for each long-poll of each service. To keep
+  background lookups untraced, pass `TracerProvider.noop` to `ConsulServiceDiscoveryAlg` alone, and give the resolver
+  and middleware your real provider.
+- Span names are unchanged: `com.dwolla.consul.ConsulServiceDiscoveryAlg.continuallyUpdating` (a background root span),
+  `com.dwolla.consul.ConsulServiceDiscoveryAlg.lookup`, `awaiting_service_availability`, and
+  `com.dwolla.consul.ConsulUriResolver.resolve`.
+- The lookup span is now `SpanKind.Client`.
+- Span attributes are now `consul.service.name`, `url.full`, `http.request.method`, `uri.original`, and
+  `uri.resolved`. The other attributes from 0.3 are no longer set. Every URI the library records (`url.full`,
+  `uri.original`, and `uri.resolved`) has its user info redacted.
+- An error marks a span as Error and records the exception. Cancelling background discovery (for example, by releasing
+  its resource) does not mark its spans as errors, but cancelling a caller's resolve does.
+- The companions provide otel4s `Attribute` instances for your own spans: `ServiceName` → `consul.service.name`,
+  `WaitPeriod` → `consul.wait.seconds` (in whole seconds), and `ConsulIndex` has an `Attribute.From` only, with no key.
+- `ServiceName`, `ConsulIndex`, and `WaitPeriod` are now plain `AnyVal` case classes, and the newtypes dependency is
+  gone. Typical use (`ServiceName("x")`, `.value`, string interpolation) is source-compatible.
+  `ConsulIndexIncrement` is gone, `ServiceName.unapply(String)` is gone, and so are the
+  `ServiceName.Type`, `ConsulIndex.Type`, and `WaitPeriod.Type` aliases.
+- Removed: the `@deprecated` constructor overloads, `AbstractConsulServiceDiscoveryAlg`, and the natchez
+  `TraceableValue` instances (the otel4s `Attribute` instances above replace them). `AnsiColorCodes` and
+  `ThirdPartyTypeCodecs` are now internal to the library, and the circe encoders it defined for ip4s `IpAddress` and
+  `Port` and for `Uri.Authority` are gone.
+- The natchez and cats-mtl dependencies are gone.

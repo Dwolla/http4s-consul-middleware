@@ -1,24 +1,23 @@
 package com.dwolla.consul
 
-import cats.data.OptionT
 import cats.effect.kernel.Resource.ExitCase
 import cats.effect.std.{Random, Supervisor}
 import cats.effect.syntax.all._
-import cats.effect.{Trace => _, _}
-import cats.mtl.Local
+import cats.effect._
 import cats.syntax.all._
-import cats.{Applicative, Monad, ~>}
+import cats.{Applicative, ~>}
 import com.dwolla.consul.ThirdPartyTypeCodecs._
 import fs2.Stream
 import fs2.concurrent.Signal
 import io.circe._
-import natchez.mtl._
-import natchez.{EntryPoint, Span, Trace}
 import org.http4s.Method.GET
 import org.http4s._
 import org.http4s.circe.jsonOf
 import org.http4s.client._
 import org.typelevel.log4cats._
+import org.typelevel.otel4s.Attribute
+import org.typelevel.otel4s.semconv.attributes.{HttpAttributes, UrlAttributes}
+import org.typelevel.otel4s.trace.{SpanFinalizer, SpanKind, StatusCode, Tracer, TracerProvider}
 
 import scala.concurrent.duration._
 
@@ -57,11 +56,10 @@ trait ConsulServiceDiscoveryAlg[F[_]] { self =>
   }
 }
 
-private class ConsulServiceDiscoveryAlgImpl[F[_] : Temporal : Logger : Random](consulBaseUri: Uri,
-                                                                               longPollTimeout: FiniteDuration,
-                                                                               client: Client[F],
-                                                                               entryPoint: Option[EntryPoint[F]])
-                                                                              (implicit L: Local[F, Span[F]]) extends ConsulServiceDiscoveryAlg[F] {
+private class ConsulServiceDiscoveryAlgImpl[F[_] : Temporal : Logger : Random : Tracer](consulBaseUri: Uri,
+                                                                                        longPollTimeout: FiniteDuration,
+                                                                                        client: Client[F],
+                                                                                       ) extends ConsulServiceDiscoveryAlg[F] {
   private sealed trait ConsulState
   private object ConsulState {
     def await: F[AwaitingValue] = Deferred[F, Vector[Uri.Authority]].map(AwaitingValue(_))
@@ -108,16 +106,16 @@ private class ConsulServiceDiscoveryAlgImpl[F[_] : Temporal : Logger : Random](c
 
   override def authorityForService(serviceName: ServiceName): Resource[F, F[Uri.Authority]] =
     Supervisor[F].flatMap { supervisor =>
-      continuallyUpdating(serviceName, consulBaseUri, longPollTimeout, client, entryPoint)
+      continuallyUpdating(serviceName, consulBaseUri, longPollTimeout, client)
         .evalMap[F[Uri.Authority]] {
           buildStateRef(_, supervisor).map { // the getter needs to stay in F, so don't flatMap here!
             _.get.flatMap[Vector[Uri.Authority]] {
                 case KnownValue(services) =>
                   services.pure[F]
                 case AwaitingValue(d) =>
-                  Trace[F].span("awaiting_service_availability") {
-                    Trace[F].put("peer.service" -> serviceName) >> d.get
-                  }
+                  Tracer[F]
+                    .span("awaiting_service_availability", Attribute.from(serviceName))
+                    .surround(d.get)
               }
               .flatMap { services =>
                 Random[F]
@@ -130,7 +128,7 @@ private class ConsulServiceDiscoveryAlgImpl[F[_] : Temporal : Logger : Random](c
     }
 
   override def authoritiesForService(serviceName: ServiceName): Resource[F, F[Vector[Uri.Authority]]] =
-    continuallyUpdating(serviceName, consulBaseUri, longPollTimeout, client, entryPoint)
+    continuallyUpdating(serviceName, consulBaseUri, longPollTimeout, client)
       .map(_.get)
       .onFinalize(Logger[F].trace(s"👋 shutting down authoritiesForService($serviceName)"))
 
@@ -139,7 +137,6 @@ private class ConsulServiceDiscoveryAlgImpl[F[_] : Temporal : Logger : Random](c
    * "A small random amount of additional `wait` time is added to the supplied maximum wait time
    * to spread out the wake up time of any concurrent requests. This adds up to `wait / 16` additional
    * time to the maximum duration."
-   ]
    */
   private val consulAdditionalRandomWaitTimeFactor: Double = 17.0/16.0
 
@@ -160,21 +157,23 @@ private class ConsulServiceDiscoveryAlgImpl[F[_] : Temporal : Logger : Random](c
                      client: Client[F],
                     ): F[(Vector[Uri.Authority], Option[ConsulIndex])] = {
     val requestUri = ConsulServiceDiscoveryAlg.serviceListUri(consulBase, serviceName, index, longPollTimeout)
+    val req = Request[F](GET, requestUri)
 
     Logger[F].trace(s"📡 getting services for $serviceName from $requestUri") >>
-      Trace[F].span("com.dwolla.consul.ConsulServiceDiscoveryAlg.lookup") {
-        val req = Request[F](GET, requestUri)
-
-        Trace[F].put(
-          "serviceName" -> serviceName.value,
-          "consulBase" -> consulBase.toString(),
-          "client.http.uri" -> req.uri.toString(),
-          "client.http.method" -> req.method.toString,
-        ) >>
+      Tracer[F]
+        .spanBuilder("com.dwolla.consul.ConsulServiceDiscoveryAlg.lookup")
+        .withSpanKind(SpanKind.Client)
+        .addAttributes(
+          Attribute.from(serviceName),
+          UrlAttributes.UrlFull(ConsulServiceDiscoveryAlg.redactedUriString(req.uri)),
+          HttpAttributes.HttpRequestMethod(req.method.name),
+        )
+        .withFinalizationStrategy(reportErrorsButNotCancellation)
+        .build
+        .surround {
           client
             .run(req)
             .onFinalizeCase(logFinalizeCase(serviceName))
-            .onFinalizeCase(traceFinalizeCase)
             .timeout((longPollTimeout * consulAdditionalRandomWaitTimeFactor) + 1.second)
             .use { resp =>
               Logger[F].trace(s"📠 ${AnsiColorCodes.red}Consul response ${AnsiColorCodes.reset}") >>
@@ -201,9 +200,6 @@ private class ConsulServiceDiscoveryAlgImpl[F[_] : Temporal : Logger : Random](c
       }
   }
 
-  private def traceFinalizeCase: ExitCase => F[Unit] =
-    exitCase => Trace[F].put("ExitCase" -> exitCase.toString)
-
   private def logFinalizeCase(serviceName: ServiceName): ExitCase => F[Unit] = {
     case Resource.ExitCase.Succeeded => Logger[F].trace(s"👋 finalized Succeeded lookup($serviceName, …).client.run")
     case Resource.ExitCase.Errored(e) => Logger[F].trace(e)(s"👋 finalized Errored lookup($serviceName, …).client.run")
@@ -219,21 +215,19 @@ private class ConsulServiceDiscoveryAlgImpl[F[_] : Temporal : Logger : Random](c
    * @param consulBase the base URI where the Consul API can be accessed, e.g. [[http://localhost:8500]]
    * @param longPollTimeout the maximum amount of time to wait before Consul should return a response
    * @param client the `org.http4s.client.Client[F]` used to interact with the Consul API. Should be configured not to timeout on blocking queries
-   * @param entryPoint an optional EntryPoint used to construct new traces for background requests. If none, a no-op span is used instead.
    * @return a `cats.effect.Resource` managing the background process and containing an effect to view the current set of available instances
    */
   private def continuallyUpdating(serviceName: ServiceName,
                                   consulBase: Uri,
                                   longPollTimeout: FiniteDuration,
                                   client: Client[F],
-                                  entryPoint: Option[EntryPoint[F]],
                                  ): Resource[F, Signal[F, Vector[Uri.Authority]]] =
     Stream.unfoldEval(none[ConsulIndex]) { maybeIndex =>
         Stream
           .retry(
-            inNewLinkedRootSpan(entryPoint) { // since this is a background task, it doesn't make sense
-                                              // to directly attach it to the trace that initially started it,
-                                              // but linking it to the new root span is helpful
+            inNewLinkedRootSpan(serviceName) { // since this is a background task, it doesn't make sense
+                                               // to directly attach it to the trace that initially started it,
+                                               // but linking it to the new root span is helpful
               lookup(serviceName, consulBase, maybeIndex, longPollTimeout, client)
                 .onError { case ex =>
                   Logger[F].warn(ex)("🔥 An exception occurred getting service details from Consul; retrying")
@@ -251,73 +245,58 @@ private class ConsulServiceDiscoveryAlgImpl[F[_] : Temporal : Logger : Random](c
       .map(_.changes)
       .onFinalize(Logger[F].trace(s"👋 shutting down continuallyUpdating($serviceName, …)"))
 
+  /**
+   * The background spans end whenever the discovery resource is released, which is part of normal operation, so
+   * cancellation leaves their status unset. An error still records the exception and marks the span as an error.
+   */
+  private val reportErrorsButNotCancellation: SpanFinalizer.Strategy = {
+    case Resource.ExitCase.Errored(e) =>
+      SpanFinalizer.recordException(e) |+| SpanFinalizer.setStatus(StatusCode.Error)
+  }
+
   private val initialRetryDelay: FiniteDuration = 250.millis
   private val nextRetryDelay: FiniteDuration => FiniteDuration = delay => (delay * 2).min(30.seconds)
 
-  private def inNewLinkedRootSpan[A](entryPoint: Option[EntryPoint[F]])
+  private def inNewLinkedRootSpan[A](serviceName: ServiceName)
                                     (fa: F[A]): F[A] =
-    OptionT.fromOption[Resource[F, *]](entryPoint)
-      .semiflatMap { ep =>
-        Trace[F]
-          .kernel
-          .map(Span.Options.Defaults.withLink)
-          .toResource
-          .flatMap {
-            ep.root("com.dwolla.consul.ConsulServiceDiscoveryAlg.continuallyUpdating", _)
-          }
-      }
-      .getOrElse(Span.noop)
-      .use(Local[F, Span[F]].scope(fa))
+    Tracer[F].currentSpanContext.flatMap { maybeSpanContext =>
+      val rootSpan =
+        Tracer[F]
+          .spanBuilder("com.dwolla.consul.ConsulServiceDiscoveryAlg.continuallyUpdating")
+          .root
+          .addAttribute(Attribute.from(serviceName))
+          .withFinalizationStrategy(reportErrorsButNotCancellation)
+
+      maybeSpanContext
+        .fold(rootSpan)(rootSpan.addLink(_))
+        .build
+        .surround(fa)
+    }
 
   private implicit def jsonEntityDecoder[A: Decoder]: EntityDecoder[F, A] = jsonOf[F, A]
 }
 
 object ConsulServiceDiscoveryAlg {
   /**
-   * Constructs a new instance of `ConsulServiceDiscoveryAlg[F]`. Since an `EntryPoint[F]` is provided, background
-   * requests will be traced in their own traces.
+   * Constructs a new instance of `ConsulServiceDiscoveryAlg[F]`. Background requests are traced in their own root
+   * spans, linked to the span (if any) that was current when the background process started. Pass
+   * `TracerProvider.noop` to turn tracing off.
    *
    * @param consulBaseUri the base URI of the Consul API to call to resolve service addresses
    * @param longPollTimeout how long to hold an open connection to the Consul API, waiting for a state change to be reported
    * @param client the http4s `Client[F]` used to make requests of the Consul API
-   * @param entryPoint an `EntryPoint[F]` used to create new root traces for background processes
-   * @param L a `Local[F, Span[F]]` instance used to change the `Span[F]` context for specific scopes
    * @tparam F the effect in which to operate
    * @return a new instance of `ConsulServiceDiscoveryAlg[F]`
    */
-  def apply[F[_] : Temporal : LoggerFactory : Random](consulBaseUri: Uri,
-                                                      longPollTimeout: FiniteDuration,
-                                                      client: Client[F],
-                                                      entryPoint: EntryPoint[F])
-                                                     (implicit L: Local[F, Span[F]]): F[ConsulServiceDiscoveryAlg[F]] =
-    make(consulBaseUri, longPollTimeout, client, entryPoint.some)
-
-  /**
-   * Constructs a new instance of `ConsulServiceDiscoveryAlg[F]`. Since no `EntryPoint[F]` is provided, background
-   * requests will not be traced.
-   *
-   * @param consulBaseUri the base URI of the Consul API to call to resolve service addresses
-   * @param longPollTimeout how long to hold an open connection to the Consul API, waiting for a state change to be reported
-   * @param client the http4s `Client[F]` used to make requests of the Consul API
-   * @param L a `Local[F, Span[F]]` instance used to change the `Span[F]` context for specific scopes
-   * @tparam F the effect in which to operate
-   * @return a new instance of `ConsulServiceDiscoveryAlg[F]`
-   */
-  def apply[F[_] : Temporal : LoggerFactory : Random](consulBaseUri: Uri,
-                                                      longPollTimeout: FiniteDuration,
-                                                      client: Client[F])
-                                                     (implicit L: Local[F, Span[F]]): F[ConsulServiceDiscoveryAlg[F]] =
-    make(consulBaseUri, longPollTimeout, client, None)
-
-  private def make[F[_] : Temporal : LoggerFactory : Random](consulBaseUri: Uri,
-                                                             longPollTimeout: FiniteDuration,
-                                                             client: Client[F],
-                                                             entryPoint: Option[EntryPoint[F]])
-                                                            (implicit L: Local[F, Span[F]]): F[ConsulServiceDiscoveryAlg[F]] =
+  def apply[F[_] : Temporal : LoggerFactory : Random : TracerProvider](consulBaseUri: Uri,
+                                                                       longPollTimeout: FiniteDuration,
+                                                                       client: Client[F]): F[ConsulServiceDiscoveryAlg[F]] =
     LoggerFactory[F]
       .create(LoggerName("com.dwolla.consul.ConsulServiceDiscoveryAlg"))
-      .map { implicit l =>
-        new ConsulServiceDiscoveryAlgImpl(consulBaseUri, longPollTimeout, client, entryPoint)
+      .flatMap { implicit l =>
+        LibraryTracer[F].map { implicit tracer =>
+          new ConsulServiceDiscoveryAlgImpl(consulBaseUri, longPollTimeout, client)
+        }
       }
 
   private[consul] def serviceListUri(consulBase: Uri,
@@ -327,45 +306,19 @@ object ConsulServiceDiscoveryAlg {
                                     ): Uri =
     consulBase / "v1" / "health" / "service" / serviceName +? OnlyHealthyServices +?? index +?? index.as(WaitPeriod(longPollTimeout))
 
-  @deprecated("maintained for binary compatibility: this version doesn't place background traces in the proper scope", "0.3.1")
-  def apply[F[_]](consulBaseUri: Uri,
-                  longPollTimeout: FiniteDuration,
-                  client: Client[F],
-                  F: Temporal[F],
-                  L: LoggerFactory[F],
-                  R: Random[F]): F[ConsulServiceDiscoveryAlg[F]] =
-    apply(consulBaseUri, longPollTimeout, client)(F, L, R, new BrokenIllegalNoopLocalSpan(F))
+  private val redactedUserInfo: Uri.UserInfo = Uri.UserInfo("REDACTED", "REDACTED".some)
 
-  @deprecated("maintained for binary compatibility: this version doesn't place background traces in the proper scope", "0.3.1")
-  def apply[F[_]](consulBaseUri: Uri,
-                  longPollTimeout: FiniteDuration,
-                  client: Client[F],
-                  F: Temporal[F],
-                  L: LoggerFactory[F],
-                  R: Random[F],
-                  T: Trace[F]): F[ConsulServiceDiscoveryAlg[F]] =
-    apply(consulBaseUri, longPollTimeout, client)(F, L, R, new BrokenIllegalNoopLocalSpan(F))
-
-  private class BrokenIllegalNoopLocalSpan[F[_]](A: Applicative[F]) extends Local[F, Span[F]] {
-    override def local[A](fa: F[A])(f: Span[F] => Span[F]): F[A] = fa
-    override def applicative: Applicative[F] = A
-    override def ask[E2 >: Span[F]]: F[E2] = A.pure(Span.noop(A))
-  }
+  /**
+   * Renders `uri` with any user info replaced by `REDACTED:REDACTED`, so that a URI recorded on a span never carries
+   * credentials. The semantic conventions require this redaction for `url.full`.
+   */
+  private[consul] def redactedUriString(uri: Uri): String =
+    uri
+      .copy(authority = uri.authority.map(authority => authority.copy(userInfo = authority.userInfo.as(redactedUserInfo))))
+      .renderString
 }
 
-@deprecated("no longer used since authorityForService semantics changed to block when no services are available", "v0.3.3")
-abstract class AbstractConsulServiceDiscoveryAlg[F[_] : Random : Monad] extends ConsulServiceDiscoveryAlg[F] {
-  override def authorityForService(serviceName: ServiceName): Resource[F, F[Uri.Authority]] =
-    authoritiesForService(serviceName)
-      .map { getCurrentValue =>
-        for {
-          services <- getCurrentValue
-          randomIndex <- Random[F].betweenInt(0, services.length)
-        } yield services(randomIndex)
-      }
-}
-
-object AnsiColorCodes {
+private[consul] object AnsiColorCodes {
   val red = "\u001b[31m"
   val reset = "\u001b[0m"
 }
