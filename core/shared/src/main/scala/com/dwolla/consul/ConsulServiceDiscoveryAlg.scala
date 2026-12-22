@@ -159,7 +159,7 @@ private class ConsulServiceDiscoveryAlgImpl[F[_] : Temporal : Logger : Random : 
     val requestUri = ConsulServiceDiscoveryAlg.serviceListUri(consulBase, serviceName, index, longPollTimeout)
     val req = Request[F](GET, requestUri)
 
-    Logger[F].trace(s"📡 getting services for $serviceName from $requestUri") >>
+    Logger[F].trace(s"📡 getting services for $serviceName from ${ConsulServiceDiscoveryAlg.redactedUriString(requestUri)}") >>
       Tracer[F]
         .spanBuilder("com.dwolla.consul.ConsulServiceDiscoveryAlg.lookup")
         .withSpanKind(SpanKind.Client)
@@ -327,9 +327,9 @@ object ConsulServiceDiscoveryAlg {
 
   /**
    * Renders `uri` with any user info replaced by `REDACTED:REDACTED` and the value of any `token` query parameter
-   * replaced by `REDACTED`, so that a URI recorded on a span never carries credentials. The semantic conventions forbid
-   * user info in `url.full`, and ask instrumentations to scrub other sensitive values they can identify, such as
-   * Consul's `token`.
+   * replaced by `REDACTED`, so that a URI recorded on a span or in a log never carries credentials. The semantic
+   * conventions forbid user info in `url.full`, and ask instrumentations to scrub other sensitive values they can
+   * identify, such as Consul's `token`.
    */
   private[consul] def redactedUriString(uri: Uri): String =
     uri

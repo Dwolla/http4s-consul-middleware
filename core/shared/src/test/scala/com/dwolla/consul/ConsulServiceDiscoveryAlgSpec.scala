@@ -166,6 +166,33 @@ class ConsulServiceDiscoveryAlgSpec
     }
   }
 
+  test("discovery never logs the credentials in the Consul base URI") {
+    val token = "0b1d6f3e-ce4a-4b8a-9c0e-5a3a3f8a2e11"
+    val consulBase = uri"http://user:secret@consul.example:8500".withQueryParam("token", token)
+    val service = ConsulApi.Service(ServiceName("svc"), ip"10.0.0.1".some, ip"10.0.0.2", port"8080", isHealthy = true)
+
+    val program =
+      Random.scalaUtilRandomSeedInt[IO](42).flatMap { implicit random =>
+        TestingLoggerFactory.ref[IO]().flatMap { implicit loggerFactory: TestingLoggerFactory[IO] =>
+          ConsulApi[IO](NonEmptyChain.one(Vector(service)), stateChangeRate = 10.seconds)
+            .map(consulApi => Client.fromHttpApp(consulApi.app))
+            .use { client =>
+              ConsulServiceDiscoveryAlg(consulBase, 5.seconds, client).flatMap(_.authoritiesForService(service.name).use(identity))
+            }
+            .product(loggerFactory.logged)
+        }
+      }
+
+    TestControl.executeEmbed(program).map { case (authorities, logged) =>
+      assertEquals(authorities.length, 1)
+      assert(logged.exists(_.message.contains("consul.example")), logged.mkString("\n")) // the base URI was logged
+      logged.foreach { message =>
+        assert(!message.message.contains("secret"), message)
+        assert(!message.message.contains(token), message)
+      }
+    }
+  }
+
   test("authorityForService returns a randomly selected instance, and blocks when no instances are available") {
     val forceHealthy = true.some
 

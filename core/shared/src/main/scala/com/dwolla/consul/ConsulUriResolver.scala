@@ -47,17 +47,17 @@ object ConsulUriResolver {
               }
           }
         case _ =>
-          Logger[F].trace(s"⚡️ using original $uri").as(uri)
+          Logger[F].trace(s"⚡️ using original ${ConsulServiceDiscoveryAlg.redactedUriString(uri)}").as(uri)
       }
 
       private def rewriteUri(source: Uri,
                              service: Host): F[Uri] =
-        Logger[F].trace(s"💫 rewriting $source") >>
+        Logger[F].trace(s"💫 rewriting ${ConsulServiceDiscoveryAlg.redactedUriString(source)}") >>
           backgroundResolver
             .take(ServiceName(service.value))
             .use(_.value)
             .map(auth => source.copy(scheme = Uri.Scheme.http.some, authority = auth.some))
-            .flatTap(newUri => Logger[F].trace(s"  rewrote $source to $newUri"))
+            .flatTap(newUri => Logger[F].trace(s"  rewrote ${ConsulServiceDiscoveryAlg.redactedUriString(source)} to ${ConsulServiceDiscoveryAlg.redactedUriString(newUri)}"))
 
     }
 }

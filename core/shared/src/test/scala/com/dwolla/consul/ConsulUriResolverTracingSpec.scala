@@ -8,6 +8,7 @@ import org.http4s._
 import org.http4s.syntax.all._
 import org.typelevel.log4cats.LoggerFactory
 import org.typelevel.log4cats.noop.NoOpFactory
+import org.typelevel.log4cats.testing.TestingLoggerFactory
 import org.typelevel.otel4s.AttributeKey
 import org.typelevel.otel4s.sdk.testkit.trace.TracesTestkit
 import org.typelevel.otel4s.sdk.trace.data.SpanData
@@ -51,6 +52,25 @@ class ConsulUriResolverTracingSpec extends CatsEffectSuite {
                       (implicit tracerProvider: TracerProvider[IO]): Resource[IO, ConsulUriResolver[IO]] = {
     implicit val loggerFactory: LoggerFactory[IO] = NoOpFactory[IO]
     ConsulUriResolver(discovery)
+  }
+
+  /** Resolves `uri` without tracing, then returns the resolved URI and every message logged along the way. */
+  private def resolveLogging(uri: Uri): IO[(Uri, Vector[TestingLoggerFactory.LogMessage])] =
+    TestingLoggerFactory.ref[IO]().flatMap { implicit loggerFactory: TestingLoggerFactory[IO] =>
+      implicit val tracerProvider: TracerProvider[IO] = TracerProvider.noop[IO]
+      ConsulUriResolver(fixedAuthority)
+        .use(_.resolve(uri))
+        .product(loggerFactory.logged)
+    }
+
+  private val token = "0b1d6f3e-ce4a-4b8a-9c0e-5a3a3f8a2e11"
+
+  private def assertNoCredentialsLogged(logged: Vector[TestingLoggerFactory.LogMessage]): Unit = {
+    assert(logged.nonEmpty, logged)
+    logged.foreach { message =>
+      assert(!message.message.contains("secret"), message)
+      assert(!message.message.contains(token), message)
+    }
   }
 
   private def named(name: String)(spans: List[SpanData]): List[SpanData] = spans.filter(_.name == name)
@@ -130,6 +150,24 @@ class ConsulUriResolverTracingSpec extends CatsEffectSuite {
         assertEquals(attribute(uriResolvedKey)(resolve), None)
         assertEquals(resolve.status.status, StatusCode.Error)
       }
+    }
+  }
+
+  test("resolving a consul URI never logs its credentials") {
+    val original = uri"consul://user:secret@svc/path".withQueryParam("token", token)
+
+    TestControl.executeEmbed(resolveLogging(original)).map { case (resolved, logged) =>
+      assertEquals(resolved, uri"http://svc.example:8080/path".withQueryParam("token", token))
+      assertNoCredentialsLogged(logged)
+    }
+  }
+
+  test("passing a non-consul URI through never logs its credentials") {
+    val original = uri"https://user:secret@example.com/path".withQueryParam("token", token)
+
+    TestControl.executeEmbed(resolveLogging(original)).map { case (resolved, logged) =>
+      assertEquals(resolved, original)
+      assertNoCredentialsLogged(logged)
     }
   }
 }
