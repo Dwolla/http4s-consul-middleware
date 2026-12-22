@@ -1,6 +1,7 @@
 package com.dwolla.consul.smithy4s
 
 import cats.effect.MonadCancelThrow
+import cats.syntax.all._
 import com.dwolla.consul.smithy.{Discoverable, ServiceName}
 import org.http4s.Request
 import org.http4s.client.Client
@@ -43,7 +44,7 @@ class ReconsulifyMiddleware[F[_] : MonadCancelThrow] extends Endpoint.Middleware
     client => Client { (req: Request[F]) =>
       service.hints.get(Discoverable.tagInstance) match {
         case Some(Discoverable(ServiceName(serviceName))) if req.uri.authority.map(_.host.value).contains(serviceName) =>
-          client.run(req.withUri(req.uri.copy(scheme = Option(scheme"consul"))))
+          client.run(req.withUri(req.uri.copy(scheme = scheme"consul".some)))
         case _ => client.run(req)
       }
     }
