@@ -161,10 +161,16 @@ object ConsulApi {
       }
     }
 
+    /** A few other services are enough to show they're filtered out. At full size, a generated progression
+      * holds up to size² services, and generating and serving that many makes the progression property slow
+      * enough on Scala.js to hit munit's 30 s test timeout.
+      */
+    private val genOtherServices: Gen[List[Service]] = Gen.resize(10, Gen.listOf(arbService.arbitrary))
+
     val genServiceListThatMayContainTheGivenName: Gen[(ServiceName, Option[Boolean]) => Vector[Service]] =
       for {
         namedGen <- Gen.option(genService)
-        otherServices <- Gen.listOf(arbService.arbitrary)
+        otherServices <- genOtherServices
         random <- arbitrary[Long].map(new util.Random(_))
       } yield { (serviceName: ServiceName, healthOverride: Option[Boolean]) =>
         val namedService: Option[Service] = namedGen.map(_(serviceName, healthOverride))
@@ -175,7 +181,7 @@ object ConsulApi {
     val genServiceListThatDoesContainTheGivenName: Gen[(ServiceName, Option[Boolean]) => Vector[Service]] =
       for {
         namedGen <- genService
-        otherServices <- Gen.listOf(arbService.arbitrary)
+        otherServices <- genOtherServices
         random <- arbitrary[Long].map(new util.Random(_))
       } yield { (serviceName: ServiceName, healthOverride: Option[Boolean]) =>
         val namedService: Service = namedGen(serviceName, healthOverride)
