@@ -27,8 +27,11 @@ class ConsulServiceDiscoveryAlgApp[F[_] : Async : Console : LoggerFactory : Netw
   def run: F[Unit] =
     Random.scalaUtilRandom[F].flatMap { implicit random =>
       Stream.resource {
+        // ConsulServiceDiscoveryAlg bounds each lookup itself, so this client turns off Ember's header and idle timeouts
         EmberClientBuilder
           .default[F]
+          .withTimeout(Duration.Inf)
+          .withIdleConnectionTime(Duration.Inf)
           .build
           .evalMap(ConsulServiceDiscoveryAlg(uri"http://localhost:8500", 1.minute, _))
       }

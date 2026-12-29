@@ -173,7 +173,7 @@ private class ConsulServiceDiscoveryAlgImpl[F[_] : Temporal : Logger : Random : 
    * @param consulBase the base URI where the Consul API can be accessed, e.g. [[http://localhost:8500]]
    * @param index the index of the last known Consul state. If provided, Consul will interpret the request as a blocking query, and no response will be returned until Consul's state changes, or the [[longPollTimeout]] expires
    * @param longPollTimeout the maximum amount of time to wait before Consul should return a response
-   * @param client the `org.http4s.client.Client[F]` used to interact with the Consul API. Should be configured not to timeout on blocking queries
+   * @param client the `org.http4s.client.Client[F]` used to interact with the Consul API. Should not time out a blocking query before the lookup's own deadline (see `consulAdditionalRandomWaitTimeFactor`)
    * @return a `Vector` containing the currently available instances of the service, and optionally the Consul state index
    */
   private def lookup(serviceName: ServiceName,
@@ -243,7 +243,7 @@ private class ConsulServiceDiscoveryAlgImpl[F[_] : Temporal : Logger : Random : 
    * @param serviceName the service to look up in the Consul API
    * @param consulBase the base URI where the Consul API can be accessed, e.g. [[http://localhost:8500]]
    * @param longPollTimeout the maximum amount of time to wait before Consul should return a response
-   * @param client the `org.http4s.client.Client[F]` used to interact with the Consul API. Should be configured not to timeout on blocking queries
+   * @param client the `org.http4s.client.Client[F]` used to interact with the Consul API. Should not time out a blocking query before the lookup's own deadline (see `consulAdditionalRandomWaitTimeFactor`)
    */
   private def lookups(serviceName: ServiceName,
                       consulBase: Uri,
@@ -278,7 +278,7 @@ private class ConsulServiceDiscoveryAlgImpl[F[_] : Temporal : Logger : Random : 
    * @param serviceName the service to look up in the Consul API
    * @param consulBase the base URI where the Consul API can be accessed, e.g. [[http://localhost:8500]]
    * @param longPollTimeout the maximum amount of time to wait before Consul should return a response
-   * @param client the `org.http4s.client.Client[F]` used to interact with the Consul API. Should be configured not to timeout on blocking queries
+   * @param client the `org.http4s.client.Client[F]` used to interact with the Consul API. Should not time out a blocking query before the lookup's own deadline (see `consulAdditionalRandomWaitTimeFactor`)
    * @return a `cats.effect.Resource` managing the background process and containing an effect to view the current set of available instances
    */
   private def continuallyUpdating(serviceName: ServiceName,
@@ -422,7 +422,13 @@ object ConsulServiceDiscoveryAlg {
    *
    * @param consulBaseUri the base URI of the Consul API to call to resolve service addresses
    * @param longPollTimeout how long to hold an open connection to the Consul API, waiting for a state change to be reported
-   * @param client the http4s `Client[F]` used to make requests of the Consul API
+   * @param client the http4s `Client[F]` used to make requests of the Consul API. Consul holds a blocking query for up
+   *               to 17/16 of `longPollTimeout` without sending anything, and each lookup has its own deadline of
+   *               `longPollTimeout * 17/16` plus a second, covering the whole response, so the client should have no
+   *               timeout shorter than that, and releasing a response shouldn't wait indefinitely for its body. With
+   *               Ember, set both `withTimeout` and `withIdleConnectionTime` to `Duration.Inf` (its idle connection
+   *               time, 60 seconds by default, also bounds the wait for the response's first bytes), and leave
+   *               `withDrainTimeout` finite.
    * @tparam F the effect in which to operate
    * @return a new instance of `ConsulServiceDiscoveryAlg[F]`
    */

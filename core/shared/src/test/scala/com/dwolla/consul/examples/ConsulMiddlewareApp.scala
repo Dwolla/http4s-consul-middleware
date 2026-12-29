@@ -76,15 +76,18 @@ object ConsulMiddlewareApp extends IOApp.Simple {
   private def consulServiceDiscoveryAlg[F[_] : Async : Random : LoggerFactory : Network : TracerProvider : MeterProvider]: Resource[F, ConsulServiceDiscoveryAlg[F]] =
     longPollClient[F].evalMap(ConsulServiceDiscoveryAlg(uri"http://localhost:8500", 1.minute, _))
 
-  private def longPollClient[F[_] : Async : Network]: Resource[F, Client[F]] = clientWithTimeout(75.seconds)
-
-  private def normalClient[F[_] : Async : Network]: Resource[F, Client[F]] = clientWithTimeout(20.seconds)
-
-  private def clientWithTimeout[F[_] : Async : Network](timeout: FiniteDuration): Resource[F, Client[F]] =
+  // ConsulServiceDiscoveryAlg bounds each lookup itself, so this client turns off Ember's header and idle timeouts
+  private def longPollClient[F[_] : Async : Network]: Resource[F, Client[F]] =
     EmberClientBuilder
       .default[F]
-      .withTimeout(timeout)
-      .withIdleConnectionTime(timeout)
+      .withTimeout(Duration.Inf)
+      .withIdleConnectionTime(Duration.Inf)
+      .build
+
+  private def normalClient[F[_] : Async : Network]: Resource[F, Client[F]] =
+    EmberClientBuilder
+      .default[F]
+      .withTimeout(20.seconds)
       .build
 
 }

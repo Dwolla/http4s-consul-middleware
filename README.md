@@ -11,8 +11,19 @@ would be rewritten and requested from `http://127.0.0.1:80/example/path`.
 
 http4s middleware wrap an underlying `Client[F]`, so we need to have such a client available. Consul's
 API uses "[blocking queries](https://www.consul.io/api/features/blocking)" implemented via long polling
-to immediately notify listeners when its internal state changes. For this reason, we recommend 
-constructing a second `Client[F]` with a much longer timeout.
+to immediately notify listeners when its internal state changes. For this reason, we recommend constructing a second
+`Client[F]` for `ConsulServiceDiscoveryAlg`, with no timeouts that could cut a blocking query short.
+
+Consul holds a blocking query until its state changes or the wait (`longPollTimeout`) runs out, plus up to 1/16 more
+of random jitter, and sends nothing until it answers. `ConsulServiceDiscoveryAlg` gives each lookup its own deadline,
+`longPollTimeout * 17/16` plus a second, covering the whole response, including its body, and retries a lookup that
+misses it. With Ember, turn off both `withTimeout` (the time to receive the response headers) and
+`withIdleConnectionTime` (the time between socket reads or writes, which also bounds the wait for the first byte of
+the response, and defaults to 60 seconds) by setting them to `Duration.Inf`, as below, but leave `withDrainTimeout`
+finite (5 seconds by default): Ember drains a response when it's released, even one whose lookup missed its deadline, so
+a stalled response delays the retry by up to that long, and Ember logs an error when the drain times out; with no drain
+timeout it would hang the lookup. With another client, make sure it has no timeout shorter than
+`longPollTimeout * 17/16` plus a second, and that releasing a response doesn't wait indefinitely for its body.
 
 If Consul needs an ACL token, send it in the `X-Consul-Token` header, added by the client you pass to
 `ConsulServiceDiscoveryAlg` (for example, with a small client middleware), rather than putting credentials in the
@@ -35,12 +46,12 @@ import scala.concurrent.duration._
 object ConsulExample extends IOApp.Simple {
   val exampleConsulUri = uri"consul://httpd/"
 
-  def clientWithTimeout[F[_] : Async : Network](timeout: FiniteDuration): Resource[F, Client[F]] =
-    EmberClientBuilder.default[F].withTimeout(timeout).build
+  // ConsulServiceDiscoveryAlg bounds each lookup itself, so this client turns off Ember's header and idle timeouts
+  def longPollClient[F[_] : Async : Network]: Resource[F, Client[F]] =
+    EmberClientBuilder.default[F].withTimeout(Duration.Inf).withIdleConnectionTime(Duration.Inf).build
 
-  def longPollClient[F[_] : Async : Network]: Resource[F, Client[F]] = clientWithTimeout(10.minutes)
-
-  def typicalClient[F[_] : Async : Network]: Resource[F, Client[F]] = clientWithTimeout(20.seconds)
+  def typicalClient[F[_] : Async : Network]: Resource[F, Client[F]] =
+    EmberClientBuilder.default[F].withTimeout(20.seconds).build
 
   def consulServiceDiscoveryAlg[F[_] : Async : Network : LoggerFactory : Random : TracerProvider : MeterProvider]: Resource[F, ConsulServiceDiscoveryAlg[F]] =
     longPollClient[F].evalMap(ConsulServiceDiscoveryAlg(uri"http://localhost:8500", 1.minute, _))
@@ -174,4 +185,8 @@ Scala 2.12 is no longer published (Scala 3 and 2.13 remain).
   `Port` and for `Uri.Authority` are gone.
 - `ConsulServiceDiscoveryAlg` now also takes an implicit otel4s `MeterProvider[F]`, and records the metrics described
   under [Metrics](#metrics). Pass `MeterProvider.noop` to turn metrics off.
+- Configure the Consul client without timeouts that could cut off a blocking query. Discovery now bounds each lookup,
+  including reading Consul's response, by `longPollTimeout` plus Consul's jitter and one second. With Ember, turn off
+  `withTimeout` and `withIdleConnectionTime` as shown in [Usage](#usage), and keep `withDrainTimeout` finite. Don't make
+  that change on 0.3, whose deadline doesn't cover the response body.
 - The natchez and cats-mtl dependencies are gone.
