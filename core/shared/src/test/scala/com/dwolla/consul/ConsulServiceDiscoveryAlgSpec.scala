@@ -450,6 +450,93 @@ class ConsulServiceDiscoveryAlgSpec
     }
   }
 
+  test("authorityForService acquires without waiting for Consul, and its getter keeps waiting while Consul doesn't answer") {
+    val program =
+      ConsulApi.scripted(Vector.fill(20)(NeverAnswers)).flatMap { case (client, _) =>
+        withAlg(client) {
+          _.authorityForService(backoffServiceName)
+            .use(getter => IO.monotonic.product(getter.timeout(60.seconds).attempt))
+            .timeout(120.seconds)
+        }
+      }
+
+    TestControl.executeEmbed(program).map { case ((acquiredAt, waited), _) =>
+      assertEquals(acquiredAt, Duration.Zero)
+      assert(waited.left.exists(_.isInstanceOf[java.util.concurrent.TimeoutException]), waited)
+    }
+  }
+
+  test("authorityForService's getter returns an instance once the first lookup answers") {
+    val program =
+      ConsulApi.scripted(Vector(AnswersAfter(3.seconds, Vector(backoffService)), NeverAnswers)).flatMap { case (client, _) =>
+        withAlg(client) {
+          _.authorityForService(backoffServiceName).use { getter =>
+            (IO.monotonic, getter, IO.monotonic).tupled
+          }
+        }
+      }
+
+    TestControl.executeEmbed(program).map { case ((acquiredAt, authority, returnedAt), _) =>
+      assertEquals(acquiredAt, Duration.Zero)
+      assertEquals(authority, backoffServiceAuthority)
+      assertEquals(returnedAt, 3.seconds)
+    }
+  }
+
+  test("canceling authorityForService's getter while the first lookup runs leaves discovery running for later callers") {
+    val program =
+      ConsulApi.scripted(Vector(AnswersAfter(5.seconds, Vector(backoffService)), NeverAnswers)).flatMap { case (client, _) =>
+        withAlg(client) {
+          _.authorityForService(backoffServiceName).use { getter =>
+            (getter.timeout(2.seconds).attempt, getter, IO.monotonic).tupled
+          }
+        }
+      }
+
+    TestControl.executeEmbed(program).map { case ((canceled, authority, returnedAt), _) =>
+      assert(canceled.left.exists(_.isInstanceOf[java.util.concurrent.TimeoutException]), canceled)
+      assertEquals(authority, backoffServiceAuthority)
+      assertEquals(returnedAt, 5.seconds)
+    }
+  }
+
+  test("authoritiesForService still waits for the first lookup before it's acquired") {
+    val program =
+      ConsulApi.scripted(Vector(AnswersAfter(3.seconds, Vector(backoffService)), NeverAnswers)).flatMap { case (client, _) =>
+        withAlg(client) {
+          _.authoritiesForService(backoffServiceName).use(getter => IO.monotonic.product(getter))
+        }
+      }
+
+    TestControl.executeEmbed(program).map { case ((acquiredAt, authorities), _) =>
+      assertEquals(acquiredAt, 3.seconds)
+      assertEquals(authorities, Vector(backoffServiceAuthority))
+    }
+  }
+
+  test("calling authorityForService's getter once at startup waits for an instance, but acquiring authoritiesForService waits only for Consul's first answer") {
+    // Consul first answers with no instances, then with one 5 s later (within the lookup timeout of about 6.3 s)
+    val script = Vector(answersWithNoInstances, AnswersAfter(5.seconds, Vector(backoffService)), NeverAnswers)
+
+    def timeToAcquire[A](acquire: ConsulServiceDiscoveryAlg[IO] => Resource[IO, A]): IO[FiniteDuration] =
+      ConsulApi.scripted(script).flatMap { case (client, _) =>
+        withAlg(client) { alg =>
+          IO.monotonic.flatMap(start => acquire(alg).use(_ => IO.monotonic.map(_ - start)))
+        }
+      }.map(_._1)
+
+    val program =
+      (
+        timeToAcquire(_.authorityForService(backoffServiceName).evalTap(identity)),
+        timeToAcquire(_.authoritiesForService(backoffServiceName)),
+      ).tupled
+
+    TestControl.executeEmbed(program).map { case (withAuthorityForService, withAuthoritiesForService) =>
+      assertEquals(withAuthorityForService, 5.seconds)
+      assertEquals(withAuthoritiesForService, Duration.Zero)
+    }
+  }
+
   test("releasing the resource during a backoff sleep finalizes promptly") {
     val program =
       ConsulApi.scripted(Vector(answers)).flatMap { case (client, requests) =>
@@ -633,6 +720,7 @@ object ConsulApi {
   sealed trait ScriptedOutcome
   object ScriptedOutcome {
     final case class Answers(instances: Vector[Service]) extends ScriptedOutcome
+    final case class AnswersAfter(duration: FiniteDuration, instances: Vector[Service]) extends ScriptedOutcome
     final case class FailsAfter(duration: FiniteDuration) extends ScriptedOutcome
     case object NeverAnswers extends ScriptedOutcome
     val failsImmediately: ScriptedOutcome = FailsAfter(Duration.Zero)
@@ -659,7 +747,7 @@ object ConsulApi {
             requests.modify { seen =>
               val outcome = outcomes.lift(seen.length).getOrElse(failsImmediately)
               val answered = outcome match {
-                case Answers(_) => true
+                case Answers(_) | AnswersAfter(_, _) => true
                 case FailsAfter(_) | NeverAnswers => false
               }
               (seen :+ ScriptedRequest(answered, now), (seen.length, outcome))
@@ -670,6 +758,8 @@ object ConsulApi {
               IO.never
             case (_, Answers(instances)) =>
               Response[IO](Status.Ok).withEntity(instances.asJson).pure[IO]
+            case (_, AnswersAfter(duration, instances)) =>
+              Response[IO](Status.Ok).withEntity(instances.asJson).pure[IO].delayBy(duration)
             case (_, FailsAfter(duration)) =>
               scriptedFailure.raiseError[IO, Response[IO]].delayBy(duration)
             case (_, NeverAnswers) =>

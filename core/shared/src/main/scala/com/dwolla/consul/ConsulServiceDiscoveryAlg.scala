@@ -1,7 +1,7 @@
 package com.dwolla.consul
 
 import cats.effect.kernel.Resource.ExitCase
-import cats.effect.std.{Random, Supervisor}
+import cats.effect.std.Random
 import cats.effect.syntax.all._
 import cats.effect._
 import cats.syntax.all._
@@ -26,6 +26,9 @@ trait ConsulServiceDiscoveryAlg[F[_]] { self =>
    * Starts a background process that will continually refresh the set of available instances of the given service.
    * The background process will live as long as the `cats.effect.Resource[F, F[Vector[Uri.Authority]]]` is in scope.
    *
+   * The `Resource` is acquired once the first lookup has succeeded, so acquiring it waits while Consul can't be
+   * reached. The getter returns the instances the latest lookup found, which may be none, without waiting.
+   *
    * @return a `cats.effect.Resource[F, F[Vector[Uri.Authority]]]` containing an effect that, when executed, contains the current set of available instances
    */
   def authoritiesForService(serviceName: ServiceName): Resource[F, F[Vector[Uri.Authority]]]
@@ -36,7 +39,9 @@ trait ConsulServiceDiscoveryAlg[F[_]] { self =>
    * From the set of available instances, one will be selected randomly and returned each time the `F[Uri.Authority]`
    * effect is executed.
    *
-   * If no instances are available, the getter semantically blocks until one is available.
+   * Unlike [[authoritiesForService]], the `Resource` is acquired as soon as the background process has started, without
+   * waiting for Consul. Until an instance is known, because the first lookup hasn't succeeded yet or because Consul
+   * reports none, the getter semantically blocks until one is.
    *
    * @return a `cats.effect.Resource[F, F[Uri.Authority]]` containing an effect that, when executed, contains a randomly selected instance, taken from the current set of available instances
    */
@@ -67,65 +72,77 @@ private class ConsulServiceDiscoveryAlgImpl[F[_] : Temporal : Logger : Random : 
   private case class KnownValue(uris: Vector[Uri.Authority]) extends ConsulState
   private case class AwaitingValue(deferred: Deferred[F, Vector[Uri.Authority]]) extends ConsulState
 
-  private def buildStateRef(uriAuthoritySignal: Signal[F, Vector[Uri.Authority]],
-                            supervisor: Supervisor[F],
-                           ): F[Ref[F, ConsulState]] =
-    ConsulState.await
-      .flatMap(Ref[F].of[ConsulState])
-      .flatTap { stateRef =>
-        supervisor.supervise {
-          uriAuthoritySignal
-            .discrete
-            .evalMap[F, Unit] {
-              case v if v.isEmpty =>
-                ConsulState.await // construct a new AwaitingValue in case we need to reset below
-                  .flatMap { (nextAwait: AwaitingValue) =>
-                    stateRef.update {
-                      case KnownValue(_) =>
-                        // we had a value, but now we don't, so reset
-                        nextAwait
-                      case stay@AwaitingValue(_) =>
-                        // we don't have a value, so discard the AwaitingValue we created and use the old one
-                        stay
-                    }
-                  }
-              case services =>
-                stateRef.flatModify {
-                  case KnownValue(_) =>
-                    // we had a previous known value, so replace it with the new value and don't do anything else
-                    KnownValue(services) -> Applicative[F].unit
-                  case AwaitingValue(d) =>
-                    // state transition into KnownValue and complete the waiting Deferred with the new value
-                    KnownValue(services) -> d.complete(services).void
-                }
+  /**
+   * Moves `stateRef` to `KnownValue` when a lookup finds instances, completing the `Deferred` that callers may be
+   * waiting on, and back to `AwaitingValue` when one finds none.
+   */
+  private def applyLookup(stateRef: Ref[F, ConsulState])
+                         (lookedUp: Vector[Uri.Authority]): F[Unit] =
+    lookedUp match {
+      case v if v.isEmpty =>
+        ConsulState.await // construct a new AwaitingValue in case we need to reset below
+          .flatMap { (nextAwait: AwaitingValue) =>
+            stateRef.update {
+              case KnownValue(_) =>
+                // we had a value, but now we don't, so reset
+                nextAwait
+              case stay@AwaitingValue(_) =>
+                // we don't have a value, so discard the AwaitingValue we created and use the old one
+                stay
             }
-            .compile
-            .drain
+          }
+      case services =>
+        stateRef.flatModify {
+          case KnownValue(_) =>
+            // we had a previous known value, so replace it with the new value and don't do anything else
+            KnownValue(services) -> Applicative[F].unit
+          case AwaitingValue(d) =>
+            // state transition into KnownValue and complete the waiting Deferred with the new value
+            KnownValue(services) -> d.complete(services).void
         }
-      }
+    }
 
   override def authorityForService(serviceName: ServiceName): Resource[F, F[Uri.Authority]] =
-    Supervisor[F].flatMap { supervisor =>
-      continuallyUpdating(serviceName, consulBaseUri, longPollTimeout, client)
-        .evalMap[F[Uri.Authority]] {
-          buildStateRef(_, supervisor).map { // the getter needs to stay in F, so don't flatMap here!
-            _.get.flatMap[Vector[Uri.Authority]] {
-                case KnownValue(services) =>
-                  services.pure[F]
-                case AwaitingValue(d) =>
-                  Tracer[F]
-                    .span("awaiting_service_availability", Attribute.from(serviceName))
-                    .surround(d.get)
-              }
-              .flatMap { services =>
-                Random[F]
-                  .betweenInt(0, services.length)
-                  .map(services(_))
-              }
+    ConsulState.await
+      .flatMap(Ref[F].of[ConsulState])
+      .toResource
+      .flatTap { stateRef =>
+        lookups(serviceName, consulBaseUri, longPollTimeout, client)
+          .evalMap(applyLookup(stateRef))
+          .compile
+          .drain
+          .guaranteeCase(logUnexpectedEnd(serviceName))
+          .background
+      }
+      .map { stateRef => // the getter needs to stay in F, so don't flatMap here!
+        stateRef.get.flatMap[Vector[Uri.Authority]] {
+            case KnownValue(services) =>
+              services.pure[F]
+            case AwaitingValue(d) =>
+              Tracer[F]
+                .span("awaiting_service_availability", Attribute.from(serviceName))
+                .surround(d.get)
           }
-        }
-        .onFinalize(Logger[F].trace(s"👋 shutting down authorityForService($serviceName)"))
-    }
+          .flatMap { services =>
+            Random[F]
+              .betweenInt(0, services.length)
+              .map(services(_))
+          }
+      }
+      .onFinalize(Logger[F].trace(s"👋 shutting down authorityForService($serviceName)"))
+
+  /**
+   * The lookup stream retries every failed lookup, so it only ends when it's canceled. If it ever ends otherwise, the
+   * getter's callers will wait for an instance until the resource is released, so say so loudly.
+   */
+  private def logUnexpectedEnd(serviceName: ServiceName): Outcome[F, Throwable, Unit] => F[Unit] = {
+    case Outcome.Errored(e) =>
+      Logger[F].error(e)(s"🔥 discovery for $serviceName stopped with an error; callers will wait for an instance until it's released")
+    case Outcome.Succeeded(_) =>
+      Logger[F].error(s"🔥 discovery for $serviceName stopped; callers will wait for an instance until it's released")
+    case Outcome.Canceled() =>
+      Applicative[F].unit
+  }
 
   override def authoritiesForService(serviceName: ServiceName): Resource[F, F[Vector[Uri.Authority]]] =
     continuallyUpdating(serviceName, consulBaseUri, longPollTimeout, client)
@@ -207,21 +224,19 @@ private class ConsulServiceDiscoveryAlgImpl[F[_] : Temporal : Logger : Random : 
   }
 
   /**
-   * Starts a background process tied to the scope of the returned `Resource` that will
-   * long-poll the Consul API for updates to the set of available instances of the given
-   * named service.
+   * Long-polls the Consul API for the set of available instances of the given named service, emitting the instances
+   * each successful lookup finds. Failed lookups are retried with backoff, so the stream runs until it's interrupted.
    *
    * @param serviceName the service to look up in the Consul API
    * @param consulBase the base URI where the Consul API can be accessed, e.g. [[http://localhost:8500]]
    * @param longPollTimeout the maximum amount of time to wait before Consul should return a response
    * @param client the `org.http4s.client.Client[F]` used to interact with the Consul API. Should be configured not to timeout on blocking queries
-   * @return a `cats.effect.Resource` managing the background process and containing an effect to view the current set of available instances
    */
-  private def continuallyUpdating(serviceName: ServiceName,
-                                  consulBase: Uri,
-                                  longPollTimeout: FiniteDuration,
-                                  client: Client[F],
-                                 ): Resource[F, Signal[F, Vector[Uri.Authority]]] =
+  private def lookups(serviceName: ServiceName,
+                      consulBase: Uri,
+                      longPollTimeout: FiniteDuration,
+                      client: Client[F],
+                     ): Stream[F, Vector[Uri.Authority]] =
     Stream.unfoldEval(none[ConsulIndex] -> maxRetryDelayWithoutInstances) { case (maybeIndex, maxRetryDelay) =>
         retryWithBackoff(maxRetryDelay) {
           inNewLinkedRootSpan(serviceName) { // since this is a background task, it doesn't make sense
@@ -234,9 +249,27 @@ private class ConsulServiceDiscoveryAlgImpl[F[_] : Temporal : Logger : Random : 
             }
         }.map { case (authorities, nextIndex) =>
           val nextMaxRetryDelay = if (authorities.isEmpty) maxRetryDelayWithoutInstances else maxRetryDelayWithInstances
-          (authorities, nextIndex -> nextMaxRetryDelay).some // this stream will unfold forever (well, until its Resource is finalized)
+          (authorities, nextIndex -> nextMaxRetryDelay).some // this stream will unfold forever (well, until it's interrupted)
         }
       }
+
+  /**
+   * Starts a background process tied to the scope of the returned `Resource` that will
+   * long-poll the Consul API for updates to the set of available instances of the given
+   * named service. The `Resource` is acquired once the first lookup has succeeded.
+   *
+   * @param serviceName the service to look up in the Consul API
+   * @param consulBase the base URI where the Consul API can be accessed, e.g. [[http://localhost:8500]]
+   * @param longPollTimeout the maximum amount of time to wait before Consul should return a response
+   * @param client the `org.http4s.client.Client[F]` used to interact with the Consul API. Should be configured not to timeout on blocking queries
+   * @return a `cats.effect.Resource` managing the background process and containing an effect to view the current set of available instances
+   */
+  private def continuallyUpdating(serviceName: ServiceName,
+                                  consulBase: Uri,
+                                  longPollTimeout: FiniteDuration,
+                                  client: Client[F],
+                                 ): Resource[F, Signal[F, Vector[Uri.Authority]]] =
+    lookups(serviceName, consulBase, longPollTimeout, client)
       .hold1Resource
       .map(_.changes)
       .onFinalize(Logger[F].trace(s"👋 shutting down continuallyUpdating($serviceName, …)"))

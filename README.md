@@ -91,6 +91,21 @@ Scala 2.12 is no longer published (Scala 3 and 2.13 remain).
   tracer can move the background process out of the trace that started it, so if `ConsulServiceDiscoveryAlg` gets
   `TracerProvider.noop` while its `Client[F]` is instrumented with a real provider, the client's spans join the trace of
   the request that first looked up the service, for as long as discovery runs.
+- `authorityForService` no longer waits for Consul before it's acquired. It returns as soon as its background process
+  has started, and its getter waits until an instance is known, whether the first lookup hasn't returned yet or
+  Consul reports no instances. `authoritiesForService` still waits for the first lookup. An app that acquired
+  `authorityForService` at startup used to hold startup until Consul answered; now it can start, and possibly pass a
+  health check, while Consul is down. To hold startup again, either:
+  - call the getter once before declaring the app ready, e.g. `authorityForService(name).evalTap(identity)`. That waits
+    until an instance is known, which is stricter than before: 0.3's acquisition returned even when Consul answered
+    with no instances; or
+  - acquire `authoritiesForService(name)`, which still waits for Consul's first answer, as before. It runs its own
+    background process, separate from `authorityForService`'s.
+
+  The middlewares and `ConsulUriResolver` start discovery lazily, per request, through their `KeyPool`, so apps that
+  use only those never held startup for Consul, and still don't. One thing does change for them: a request canceled
+  while it waits for an instance (for example, by its timeout while Consul is down) now returns a running discovery
+  process to the pool for the next request, where before, canceling the blocked acquisition shut that process down.
 - Span names are unchanged: `com.dwolla.consul.ConsulServiceDiscoveryAlg.continuallyUpdating` (a background root span),
   `com.dwolla.consul.ConsulServiceDiscoveryAlg.lookup`, `awaiting_service_availability`, and
   `com.dwolla.consul.ConsulUriResolver.resolve`.

@@ -310,6 +310,34 @@ class ConsulServiceDiscoveryAlgTracingSpec extends CatsEffectSuite {
     }
   }
 
+  test("the first caller of a new discovery process records one awaiting_service_availability span covering the first lookup") {
+    val program = traced { implicit tracerProvider =>
+      ConsulApi.scripted(Vector(AnswersAfter(2.seconds, Vector(service)), NeverAnswers)).flatMap { case (client, _) =>
+        alg(consulBase, client).flatMap(_.authorityForService(serviceName).use(identity))
+      }
+    }
+
+    TestControl.executeEmbed(program).map { case (authority, spans) =>
+      val awaiting = named(awaitingSpanName)(spans)
+
+      assertEquals(authority.port, 8080.some)
+      assertEquals(awaiting.map(span => span.endTimestamp.map(_ - span.startTimestamp)), List(2.seconds.some), spans)
+    }
+  }
+
+  test("a caller that arrives once the first lookup has found instances records no awaiting_service_availability span") {
+    val program = traced { implicit tracerProvider =>
+      consulReturning(NonEmptyChain.one(Vector(service))).use { client =>
+        alg(consulBase, client).flatMap(_.authorityForService(serviceName).use(getter => IO.sleep(1.second) >> getter))
+      }
+    }
+
+    TestControl.executeEmbed(program).map { case (authority, spans) =>
+      assertEquals(authority.port, 8080.some)
+      assertEquals(named(awaitingSpanName)(spans), List.empty[SpanData])
+    }
+  }
+
   test("releasing the resource during a backoff sleep finalizes promptly with tracing on") {
     val program = traced { implicit tracerProvider =>
       ConsulApi.scripted(Vector(answers)).flatMap { case (client, requests) =>
