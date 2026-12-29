@@ -161,6 +161,8 @@ private class ConsulServiceDiscoveryAlgImpl[F[_] : Temporal : Logger : Random : 
    * "A small random amount of additional `wait` time is added to the supplied maximum wait time
    * to spread out the wake up time of any concurrent requests. This adds up to `wait / 16` additional
    * time to the maximum duration."
+   *
+   * So each lookup's deadline is `longPollTimeout` times this factor, plus a second.
    */
   private val consulAdditionalRandomWaitTimeFactor: Double = 17.0/16.0
 
@@ -198,7 +200,6 @@ private class ConsulServiceDiscoveryAlgImpl[F[_] : Temporal : Logger : Random : 
           client
             .run(req)
             .onFinalizeCase(logFinalizeCase(serviceName))
-            .timeout((longPollTimeout * consulAdditionalRandomWaitTimeFactor) + 1.second)
             .use { resp =>
               Logger[F].trace(s"📠 ${AnsiColorCodes.red}Consul response ${AnsiColorCodes.reset}") >>
                 resp
@@ -217,6 +218,9 @@ private class ConsulServiceDiscoveryAlgImpl[F[_] : Temporal : Logger : Random : 
                   }
                   .tupleRight(resp.headers.get[ConsulIndex])
             }
+            // the deadline covers reading the body, not just receiving the headers, so a response that stalls
+            // partway through fails the lookup, to be retried, instead of hanging it
+            .timeout((longPollTimeout * consulAdditionalRandomWaitTimeFactor) + 1.second)
             .onError {
               case ex if !ex.isInstanceOf[java.util.concurrent.TimeoutException] =>
                 Logger[F].error(ex)(s"📠 ${AnsiColorCodes.red}Consul response error${AnsiColorCodes.reset}")

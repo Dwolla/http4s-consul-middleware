@@ -435,6 +435,28 @@ class ConsulServiceDiscoveryAlgSpec
     }
   }
 
+  test("a lookup whose response body stalls after the headers fails at the client-side timeout and is retried") {
+    val movedServiceAddress = ip"10.0.0.3"
+    val movedService = backoffService.copy(address = movedServiceAddress.some)
+    val program =
+      ConsulApi.scripted(Vector(answers, BodyNeverEnds, Answers(Vector(movedService)), NeverAnswers)).flatMap { case (client, requests) =>
+        withAlg(client, longPollTimeout = 5.seconds) {
+          _.authoritiesForService(backoffServiceName).use { getter =>
+            IO.sleep(10.seconds) >> (getter, requests).tupled
+          }
+        }
+      }
+
+    TestControl.executeEmbed(program).map { case ((served, requests), logged) =>
+      val timeout = clientSideTimeout(5.seconds) // 6.3125 s
+      assertEquals(requests.take(3).map(_.startedAt), Vector(Duration.Zero, Duration.Zero, timeout))
+      assertEquals(served, Vector(Uri.Authority(None, Host.fromIpAddress(movedServiceAddress), backoffServicePort.value.some)))
+      val firstWarning = retryWarnings(logged).headOption.flatMap(_.throwOpt)
+      assert(firstWarning.exists(_.isInstanceOf[java.util.concurrent.TimeoutException]), firstWarning)
+      assert(!logged.exists(_.level == LogLevel.Error), logged)
+    }
+  }
+
   test("a failure to start a lookup's span is logged and retried with backoff") {
     val program =
       tracerProviderThatCannotStartSpans.use { tracerProvider =>
@@ -725,6 +747,8 @@ object ConsulApi {
     final case class AnswersAfter(duration: FiniteDuration, instances: Vector[Service]) extends ScriptedOutcome
     final case class FailsAfter(duration: FiniteDuration) extends ScriptedOutcome
     case object NeverAnswers extends ScriptedOutcome
+    /** Sends the response headers, then a body that never sends a byte or ends. */
+    case object BodyNeverEnds extends ScriptedOutcome
     val failsImmediately: ScriptedOutcome = FailsAfter(Duration.Zero)
   }
 
@@ -750,7 +774,7 @@ object ConsulApi {
               val outcome = outcomes.lift(seen.length).getOrElse(failsImmediately)
               val answered = outcome match {
                 case Answers(_) | AnswersAfter(_, _) => true
-                case FailsAfter(_) | NeverAnswers => false
+                case FailsAfter(_) | NeverAnswers | BodyNeverEnds => false
               }
               (seen :+ ScriptedRequest(answered, now), (seen.length, outcome))
             }
@@ -766,10 +790,14 @@ object ConsulApi {
               scriptedFailure.raiseError[IO, Response[IO]].delayBy(duration)
             case (_, NeverAnswers) =>
               IO.never
+            case (_, BodyNeverEnds) =>
+              Response[IO](Status.Ok).withBodyStream(Stream.never[IO]).pure[IO]
           }
       }
 
-      (Client.fromHttpApp(app), requests.get)
+      // Unlike Client.fromHttpApp, which drains a response's body when it's released, this hands each response back
+      // as the app made it, so releasing one whose body never ends (BodyNeverEnds) doesn't wait for it forever.
+      (Client[IO](app(_).toResource), requests.get)
     }
   }
 
