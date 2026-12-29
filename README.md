@@ -97,7 +97,8 @@ Scala 2.12 is no longer published (Scala 3 and 2.13 remain).
 - The lookup span is now `SpanKind.Client`.
 - Span attributes are now `consul.service.name`, `url.full`, `http.request.method`, `uri.original`, and
   `uri.resolved`. The other attributes from 0.3 are no longer set. Every URI the library records (`url.full`,
-  `uri.original`, and `uri.resolved`) has its user info redacted.
+  `uri.original`, and `uri.resolved`) has its user info redacted, along with the values of Consul's `token` query
+  parameter and of the query parameters the semantic conventions say to redact by default (such as `sig`).
 - An error marks a span as Error and records the exception. Cancelling background discovery (for example, by releasing
   its resource) does not mark its spans as errors, but cancelling a caller's resolve does.
 - The companions provide otel4s `Attribute` instances for your own spans: `ServiceName` → `consul.service.name`,

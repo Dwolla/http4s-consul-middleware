@@ -339,26 +339,33 @@ object ConsulServiceDiscoveryAlg {
 
   private val redactedUserInfo: Uri.UserInfo = Uri.UserInfo("REDACTED", "REDACTED".some)
 
-  /** Consul accepts an ACL token in this query parameter. */
-  private val tokenQueryParameter: String = "token"
+  /**
+   * The query parameters whose values are redacted, matched case-sensitively: `token`, in which Consul accepts an ACL
+   * token, and the keys the semantic conventions say to redact from `url.full` by default.
+   */
+  private val sensitiveQueryParameters: Set[String] =
+    Set("token", "X-Amz-Signature", "X-Amz-Credential", "X-Amz-Security-Token", "sig", "X-Goog-Signature")
+
+  private def isSensitive(pair: (String, Option[String])): Boolean =
+    sensitiveQueryParameters.contains(pair._1) && pair._2.isDefined
 
   /**
-   * Rebuilding a query re-encodes every pair, so a query without a token value is returned as it is, to render exactly
-   * as written.
+   * Rebuilding a query re-encodes every pair, so a query without a sensitive value is returned as it is, to render
+   * exactly as written.
    */
   private def redactedQuery(query: Query): Query =
-    if (query.pairs.exists { case (key, value) => key == tokenQueryParameter && value.isDefined })
+    if (query.pairs.exists(isSensitive))
       Query.fromVector(query.pairs.map {
-        case (`tokenQueryParameter`, Some(_)) => tokenQueryParameter -> "REDACTED".some
+        case pair @ (key, _) if isSensitive(pair) => key -> "REDACTED".some
         case pair => pair
       })
     else query
 
   /**
-   * Renders `uri` with any user info replaced by `REDACTED:REDACTED` and the value of any `token` query parameter
-   * replaced by `REDACTED`, so that a URI recorded on a span or in a log never carries credentials. The semantic
-   * conventions forbid user info in `url.full`, and ask instrumentations to scrub other sensitive values they can
-   * identify, such as Consul's `token`.
+   * Renders `uri` with any user info replaced by `REDACTED:REDACTED` and the values of sensitive query parameters
+   * (Consul's `token`, and the semantic conventions' defaults, such as `sig`) replaced by `REDACTED`. Every URI this
+   * library renders on a span or in a log goes through it. The semantic conventions forbid user info in `url.full`,
+   * and ask instrumentations to scrub other sensitive values they can identify.
    */
   private[consul] def redactedUriString(uri: Uri): String =
     uri

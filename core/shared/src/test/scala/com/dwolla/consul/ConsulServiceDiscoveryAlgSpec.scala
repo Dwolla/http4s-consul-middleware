@@ -76,21 +76,25 @@ class ConsulServiceDiscoveryAlgSpec
       password <- arbitrary[Option[String]]
     } yield Uri.UserInfo(username, password)
 
-  private def withoutTokenParameters(uri: Uri): Uri =
-    if (uri.query.pairs.exists(_._1 == "token")) uri.copy(query = Query.fromVector(uri.query.pairs.filterNot(_._1 == "token")))
+  /** Consul's ACL token, and the query parameters the semantic conventions say to redact by default. */
+  private val sensitiveQueryParameters = Set("token", "X-Amz-Signature", "X-Amz-Credential", "X-Amz-Security-Token", "sig", "X-Goog-Signature")
+
+  private def withoutSensitiveParameters(uri: Uri): Uri =
+    if (uri.query.pairs.exists(pair => sensitiveQueryParameters.contains(pair._1)))
+      uri.copy(query = Query.fromVector(uri.query.pairs.filterNot(pair => sensitiveQueryParameters.contains(pair._1))))
     else uri
 
-  test("redacting a URI without user info or a token renders it unchanged") {
+  test("redacting a URI without user info or a sensitive query parameter renders it unchanged") {
     Prop.forAll { (uri: Uri) =>
-      val withoutUserInfo = withoutTokenParameters(uri.copy(authority = uri.authority.map(_.copy(userInfo = None))))
+      val withoutUserInfo = withoutSensitiveParameters(uri.copy(authority = uri.authority.map(_.copy(userInfo = None))))
 
       assertEquals(ConsulServiceDiscoveryAlg.redactedUriString(withoutUserInfo), withoutUserInfo.renderString)
     }
   }
 
-  test("redacting a URI without an authority or a token renders it unchanged") {
+  test("redacting a URI without an authority or a sensitive query parameter renders it unchanged") {
     Prop.forAll { (uri: Uri) =>
-      val withoutAuthority = withoutTokenParameters(uri.copy(authority = None))
+      val withoutAuthority = withoutSensitiveParameters(uri.copy(authority = None))
 
       assertEquals(ConsulServiceDiscoveryAlg.redactedUriString(withoutAuthority), withoutAuthority.renderString)
     }
@@ -98,8 +102,8 @@ class ConsulServiceDiscoveryAlgSpec
 
   test("redacting a URI replaces any user info with REDACTED:REDACTED") {
     Prop.forAll(arbitrary[Uri], arbitrary[Uri.Authority], genUserInfo) { (uri: Uri, authority: Uri.Authority, userInfo: Uri.UserInfo) =>
-      val withUserInfo = withoutTokenParameters(uri).copy(authority = authority.copy(userInfo = userInfo.some).some)
-      val redacted = withoutTokenParameters(uri).copy(authority = authority.copy(userInfo = redactedUserInfo.some).some)
+      val withUserInfo = withoutSensitiveParameters(uri).copy(authority = authority.copy(userInfo = userInfo.some).some)
+      val redacted = withoutSensitiveParameters(uri).copy(authority = authority.copy(userInfo = redactedUserInfo.some).some)
 
       assertEquals(ConsulServiceDiscoveryAlg.redactedUriString(withUserInfo), redacted.renderString)
     }
@@ -111,7 +115,7 @@ class ConsulServiceDiscoveryAlgSpec
 
   test("redacting a URI replaces the value of a token query parameter with REDACTED") {
     Prop.forAll(arbitrary[Uri], Gen.uuid) { (uri: Uri, token: java.util.UUID) =>
-      val withoutCredentials = withoutTokenParameters(uri.copy(authority = uri.authority.map(_.copy(userInfo = None))))
+      val withoutCredentials = withoutSensitiveParameters(uri.copy(authority = uri.authority.map(_.copy(userInfo = None))))
 
       assertEquals(
         ConsulServiceDiscoveryAlg.redactedUriString(withoutCredentials.withQueryParam("token", token.toString)),
@@ -129,6 +133,26 @@ class ConsulServiceDiscoveryAlgSpec
 
   test("redacting a parsed URI without a token keeps its query exactly as written") {
     assertEquals(ConsulServiceDiscoveryAlg.redactedUriString(uri"http://consul.example:8500/v1?dc=a%2Fb&flag&x=1+2"), "http://consul.example:8500/v1?dc=a%2Fb&flag&x=1+2")
+  }
+
+  test("redacting a URI replaces the values of the semantic conventions' default sensitive query parameters with REDACTED") {
+    val genSemconvSensitiveKey = Gen.oneOf(sensitiveQueryParameters - "token")
+
+    Prop.forAll(arbitrary[Uri], genSemconvSensitiveKey, Gen.uuid) { (uri: Uri, key: String, value: java.util.UUID) =>
+      val withoutCredentials = withoutSensitiveParameters(uri.copy(authority = uri.authority.map(_.copy(userInfo = None))))
+
+      assertEquals(
+        ConsulServiceDiscoveryAlg.redactedUriString(withoutCredentials.withQueryParam(key, value.toString)),
+        withoutCredentials.withQueryParam(key, "REDACTED").renderString,
+      )
+    }
+  }
+
+  test("redacting a URI matches sensitive query parameter names case-sensitively") {
+    assertEquals(
+      ConsulServiceDiscoveryAlg.redactedUriString(uri"http://consul.example:8500/v1?SIG=a&Token=b"),
+      "http://consul.example:8500/v1?SIG=a&Token=b",
+    )
   }
 
   test("redacting a Consul lookup URI hides an ACL token given in the base URI's query") {
