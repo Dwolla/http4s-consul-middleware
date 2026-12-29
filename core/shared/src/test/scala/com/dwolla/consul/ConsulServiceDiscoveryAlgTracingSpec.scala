@@ -13,6 +13,7 @@ import org.http4s.syntax.all._
 import org.typelevel.log4cats.LoggerFactory
 import org.typelevel.log4cats.noop.NoOpFactory
 import org.typelevel.otel4s.AttributeKey
+import org.typelevel.otel4s.metrics.MeterProvider
 import org.typelevel.otel4s.sdk.testkit.trace.TracesTestkit
 import org.typelevel.otel4s.sdk.trace.data.SpanData
 import org.typelevel.otel4s.trace.{SpanKind, StatusCode, TracerProvider}
@@ -21,6 +22,8 @@ import scala.concurrent.duration._
 
 class ConsulServiceDiscoveryAlgTracingSpec extends CatsEffectSuite {
   import ConsulApi.ScriptedOutcome._
+
+  private implicit val noopMeterProvider: MeterProvider[IO] = MeterProvider.noop[IO]
 
   private val continuallyUpdatingSpanName = "com.dwolla.consul.ConsulServiceDiscoveryAlg.continuallyUpdating"
   private val lookupSpanName = "com.dwolla.consul.ConsulServiceDiscoveryAlg.lookup"

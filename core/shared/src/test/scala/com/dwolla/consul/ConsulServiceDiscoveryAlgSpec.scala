@@ -31,6 +31,7 @@ import org.scalacheck.effect.PropF
 import org.typelevel.log4cats.extras.LogLevel
 import org.typelevel.log4cats.testing.TestingLoggerFactory
 import org.typelevel.log4cats.testing.TestingLoggerFactory.LogMessage
+import org.typelevel.otel4s.metrics.MeterProvider
 import org.typelevel.otel4s.sdk.testkit.trace.TracesTestkit
 import org.typelevel.otel4s.sdk.trace.IdGenerator
 import org.typelevel.otel4s.trace.TracerProvider
@@ -45,6 +46,7 @@ class ConsulServiceDiscoveryAlgSpec
   import ConsulServiceDiscoveryAlgSpec._
 
   private implicit val noopTracerProvider: TracerProvider[IO] = TracerProvider.noop[IO]
+  private implicit val noopMeterProvider: MeterProvider[IO] = MeterProvider.noop[IO]
 
   test("Consul service lookup URI construction") {
     Prop.forAll { (consulBase: Uri,
@@ -276,7 +278,7 @@ class ConsulServiceDiscoveryAlgSpec
                         (f: ConsulServiceDiscoveryAlg[IO] => IO[A]): IO[(A, Vector[LogMessage])] =
     Random.scalaUtilRandomSeedInt[IO](42).flatMap { implicit random =>
       TestingLoggerFactory.ref[IO]().flatMap { implicit loggerFactory: TestingLoggerFactory[IO] =>
-        ConsulServiceDiscoveryAlg(uri"/", longPollTimeout, client)(Temporal[IO], loggerFactory, random, tracerProvider)
+        ConsulServiceDiscoveryAlg(uri"/", longPollTimeout, client)(Temporal[IO], loggerFactory, random, tracerProvider, noopMeterProvider)
           .flatMap(f)
           .product(loggerFactory.logged)
       }
@@ -589,7 +591,7 @@ object ConsulServiceDiscoveryAlgSpec {
   private val spanStartFailure = new RuntimeException("simulated failure to start a span")
 
   /** A real SDK tracer provider whose spans can't start, because generating a span's ID fails. */
-  private val tracerProviderThatCannotStartSpans: Resource[IO, TracerProvider[IO]] =
+  private[consul] val tracerProviderThatCannotStartSpans: Resource[IO, TracerProvider[IO]] =
     Random.scalaUtilRandomSeedInt[IO](42).toResource.flatMap { random =>
       val randomThatFails = random.mapK(new (IO ~> IO) {
         override def apply[A](fa: IO[A]): IO[A] = spanStartFailure.raiseError[IO, A]

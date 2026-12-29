@@ -14,13 +14,14 @@ import org.http4s.ember.client.EmberClientBuilder
 import org.http4s.syntax.all._
 import org.typelevel.log4cats.noop.NoOpFactory
 import org.typelevel.log4cats.LoggerFactory
+import org.typelevel.otel4s.metrics.MeterProvider
 import org.typelevel.otel4s.sdk.OpenTelemetrySdk
 import org.typelevel.otel4s.sdk.exporter.otlp.autoconfigure.OtlpExportersAutoConfigure
 import org.typelevel.otel4s.trace.TracerProvider
 
 import scala.concurrent.duration._
 
-class ConsulServiceDiscoveryAlgApp[F[_] : Async : Console : LoggerFactory : Network : TracerProvider] extends Http4sClientDsl[F] {
+class ConsulServiceDiscoveryAlgApp[F[_] : Async : Console : LoggerFactory : Network : TracerProvider : MeterProvider] extends Http4sClientDsl[F] {
   private val serviceName = ServiceName("httpd")
 
   def run: F[Unit] =
@@ -57,8 +58,10 @@ object ConsulServiceDiscoveryAlgApp extends IOApp.Simple {
         _.addPropertiesLoader(Map("otel.service.name" -> "ConsulServiceDiscoveryAlgApp").pure[IO])
           .addExportersConfigurer(OtlpExportersAutoConfigure[IO])
       }
-      .map(_.sdk.tracerProvider)
-      .use { implicit tracerProvider =>
+      .map(_.sdk)
+      .use { sdk =>
+        implicit val tracerProvider: TracerProvider[IO] = sdk.tracerProvider
+        implicit val meterProvider: MeterProvider[IO] = sdk.meterProvider
         new ConsulServiceDiscoveryAlgApp[IO].run
       }
 }

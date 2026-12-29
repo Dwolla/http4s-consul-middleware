@@ -23,6 +23,7 @@ import fs2.io.net.Network
 import org.http4s.Method.GET, org.http4s.client.Client, org.http4s.ember.client.EmberClientBuilder, org.http4s.syntax.all._, org.http4s.client.dsl.io._
 import org.typelevel.log4cats.LoggerFactory
 import org.typelevel.log4cats.noop.NoOpFactory
+import org.typelevel.otel4s.metrics.MeterProvider
 import org.typelevel.otel4s.trace.TracerProvider
 import scala.concurrent.duration._
 
@@ -36,10 +37,10 @@ object ConsulExample extends IOApp.Simple {
 
   def typicalClient[F[_] : Async : Network]: Resource[F, Client[F]] = clientWithTimeout(20.seconds)
 
-  def consulServiceDiscoveryAlg[F[_] : Async : Network : LoggerFactory : Random : TracerProvider]: Resource[F, ConsulServiceDiscoveryAlg[F]] =
+  def consulServiceDiscoveryAlg[F[_] : Async : Network : LoggerFactory : Random : TracerProvider : MeterProvider]: Resource[F, ConsulServiceDiscoveryAlg[F]] =
     longPollClient[F].evalMap(ConsulServiceDiscoveryAlg(uri"http://localhost:8500", 1.minute, _))
 
-  def consulAwareClient[F[_] : Async : Network : LoggerFactory : Random : TracerProvider]: Resource[F, Client[F]] =
+  def consulAwareClient[F[_] : Async : Network : LoggerFactory : Random : TracerProvider : MeterProvider]: Resource[F, Client[F]] =
     (consulServiceDiscoveryAlg[F], typicalClient[F])
       .parMapN(ConsulMiddleware(_)(_))
       .flatten
@@ -50,6 +51,9 @@ object ConsulExample extends IOApp.Simple {
   // in a real app you'd use a real TracerProvider, such as the one from an otel4s SDK built with
   // OpenTelemetrySdk.autoConfigured (see otel4s's documentation, or the example apps in this repository's tests)
   implicit val tracerProvider: TracerProvider[IO] = TracerProvider.noop[IO]
+
+  // likewise, a real app would use the SDK's MeterProvider; MeterProvider.noop turns metrics off
+  implicit val meterProvider: MeterProvider[IO] = MeterProvider.noop[IO]
 
   override def run: IO[Unit] =
     Random.scalaUtilRandom[IO].flatMap { implicit random =>
@@ -73,6 +77,39 @@ object ConsulExample extends IOApp.Simple {
     }
 }
 ```
+
+### Metrics
+
+`ConsulServiceDiscoveryAlg` records these metrics with its implicit otel4s `MeterProvider[F]`, under the same
+instrumentation scope as its spans (`com.dwolla.consul` and the library's version). Pass `MeterProvider.noop` to turn
+metrics off.
+
+| Name                            | Instrument               | Unit         | Attributes                          |
+|---------------------------------|--------------------------|--------------|-------------------------------------|
+| `consul.service.instance.count` | `Long` observable gauge  | `{instance}` | `consul.service.name`               |
+| `consul.service.wait.duration`  | `Double` histogram       | `s`          | `consul.service.name`, `error.type` |
+| `consul.lookup.failures`        | `Long` counter           | `{failure}`  | `consul.service.name`, `error.type` |
+
+- `consul.service.instance.count` is the number of healthy instances background discovery knows for the service. When
+  more than one internal poller runs for the same service, it's the most any of them last found. It's an observable
+  gauge, so it's reported at every collection from the service's first completed lookup on, and it stops being reported,
+  rather than reporting 0, once discovery for the service is released: a 0 always means Consul found no healthy
+  instances. The exception is otel4s-sdk 0.19 with delta temporality, which keeps exporting an observable gauge's last
+  observation after its callback is released, so there a released service's last count stays in the export; with
+  cumulative temporality, the default for the otel4s SDK's OTLP exporter, or with the OpenTelemetry Java SDK (through
+  otel4s-oteljava) under either temporality, the series stops. The series is keyed only by service name, so two
+  `ConsulServiceDiscoveryAlg`s in one app (for example, one per datacenter) that discover the same service share it:
+  each observes its own count, and the exported value is whichever observation the SDK keeps (the last one), not their
+  sum.
+- `consul.service.wait.duration` records how long a caller of `authorityForService` (and so a request through the
+  middleware) waited for an instance of the service to become known, including while a new discovery process makes
+  its first lookup, so the first request for a service usually records a wait. Callers that didn't have to wait record
+  nothing. A wait that ended without an instance is recorded too, with `error.type` set: `canceled` when the caller
+  was canceled (for example, by its request timeout), or the exception's fully qualified class name when the wait
+  failed. Waits that got an instance have no `error.type`. Its bucket boundaries are the ones the semantic conventions
+  advise for HTTP request durations (5 ms to 10 s), plus 30 and 60 s.
+- `consul.lookup.failures` counts each failed background lookup attempt, including timeouts. `error.type` is the
+  exception's fully qualified class name.
 
 ## Upgrading from 0.3
 
@@ -126,4 +163,6 @@ Scala 2.12 is no longer published (Scala 3 and 2.13 remain).
   `TraceableValue` instances (the otel4s `Attribute` instances above replace them). `AnsiColorCodes` and
   `ThirdPartyTypeCodecs` are now internal to the library, and the circe encoders it defined for ip4s `IpAddress` and
   `Port` and for `Uri.Authority` are gone.
+- `ConsulServiceDiscoveryAlg` now also takes an implicit otel4s `MeterProvider[F]`, and records the metrics described
+  under [Metrics](#metrics). Pass `MeterProvider.noop` to turn metrics off.
 - The natchez and cats-mtl dependencies are gone.

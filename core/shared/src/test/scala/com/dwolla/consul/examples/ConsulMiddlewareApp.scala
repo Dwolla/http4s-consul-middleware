@@ -18,13 +18,14 @@ import org.http4s.ember.client.EmberClientBuilder
 import org.http4s.syntax.all._
 import org.typelevel.log4cats.noop.NoOpFactory
 import org.typelevel.log4cats.LoggerFactory
+import org.typelevel.otel4s.metrics.MeterProvider
 import org.typelevel.otel4s.sdk.OpenTelemetrySdk
 import org.typelevel.otel4s.sdk.exporter.otlp.autoconfigure.OtlpExportersAutoConfigure
 import org.typelevel.otel4s.trace.TracerProvider
 
 import scala.concurrent.duration._
 
-class ConsulMiddlewareApp[F[_] : Async : Console : LoggerFactory : Network : TracerProvider] extends Http4sClientDsl[F] {
+class ConsulMiddlewareApp[F[_] : Async : Console : LoggerFactory : Network : TracerProvider : MeterProvider] extends Http4sClientDsl[F] {
   val exampleConsulUri: Uri = uri"consul://httpd/"
 
   def run: F[Unit] =
@@ -60,17 +61,19 @@ object ConsulMiddlewareApp extends IOApp.Simple {
         _.addPropertiesLoader(Map("otel.service.name" -> "ConsulMiddlewareApp").pure[IO])
           .addExportersConfigurer(OtlpExportersAutoConfigure[IO])
       }
-      .map(_.sdk.tracerProvider)
-      .use { implicit tracerProvider =>
+      .map(_.sdk)
+      .use { sdk =>
+        implicit val tracerProvider: TracerProvider[IO] = sdk.tracerProvider
+        implicit val meterProvider: MeterProvider[IO] = sdk.meterProvider
         new ConsulMiddlewareApp[IO].run
       }
 
-  private[ConsulMiddlewareApp] def consulAwareClient[F[_] : Async : Random : LoggerFactory : Network : TracerProvider]: Resource[F, Client[F]] =
+  private[ConsulMiddlewareApp] def consulAwareClient[F[_] : Async : Random : LoggerFactory : Network : TracerProvider : MeterProvider]: Resource[F, Client[F]] =
     (consulServiceDiscoveryAlg[F], normalClient[F])
       .parMapN(ConsulMiddleware(_)(_))
       .flatten
 
-  private def consulServiceDiscoveryAlg[F[_] : Async : Random : LoggerFactory : Network : TracerProvider]: Resource[F, ConsulServiceDiscoveryAlg[F]] =
+  private def consulServiceDiscoveryAlg[F[_] : Async : Random : LoggerFactory : Network : TracerProvider : MeterProvider]: Resource[F, ConsulServiceDiscoveryAlg[F]] =
     longPollClient[F].evalMap(ConsulServiceDiscoveryAlg(uri"http://localhost:8500", 1.minute, _))
 
   private def longPollClient[F[_] : Async : Network]: Resource[F, Client[F]] = clientWithTimeout(75.seconds)

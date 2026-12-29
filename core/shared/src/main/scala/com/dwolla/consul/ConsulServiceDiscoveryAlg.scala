@@ -16,6 +16,7 @@ import org.http4s.circe.jsonOf
 import org.http4s.client._
 import org.typelevel.log4cats._
 import org.typelevel.otel4s.Attribute
+import org.typelevel.otel4s.metrics.MeterProvider
 import org.typelevel.otel4s.semconv.attributes.{HttpAttributes, UrlAttributes}
 import org.typelevel.otel4s.trace.{SpanFinalizer, SpanKind, StatusCode, Tracer, TracerProvider}
 
@@ -64,6 +65,9 @@ trait ConsulServiceDiscoveryAlg[F[_]] { self =>
 private class ConsulServiceDiscoveryAlgImpl[F[_] : Temporal : Logger : Random : Tracer](consulBaseUri: Uri,
                                                                                         longPollTimeout: FiniteDuration,
                                                                                         client: Client[F],
+                                                                                        metrics: DiscoveryMetrics[F],
+                                                                                        nextDiscoveryProcess: Ref[F, DiscoveryProcess],
+                                                                                        instanceCounts: Ref[F, Map[ServiceName, Map[DiscoveryProcess, Long]]],
                                                                                        ) extends ConsulServiceDiscoveryAlg[F] {
   private sealed trait ConsulState
   private object ConsulState {
@@ -107,21 +111,24 @@ private class ConsulServiceDiscoveryAlgImpl[F[_] : Temporal : Logger : Random : 
       .flatMap(Ref[F].of[ConsulState])
       .toResource
       .flatTap { stateRef =>
-        lookups(serviceName, consulBaseUri, longPollTimeout, client)
-          .evalMap(applyLookup(stateRef))
-          .compile
-          .drain
-          .guaranteeCase(logUnexpectedEnd(serviceName))
-          .background
+        lookups(serviceName, consulBaseUri, longPollTimeout, client).flatMap {
+          _.evalMap(applyLookup(stateRef))
+            .compile
+            .drain
+            .guaranteeCase(logUnexpectedEnd(serviceName))
+            .background
+        }
       }
       .map { stateRef => // the getter needs to stay in F, so don't flatMap here!
         stateRef.get.flatMap[Vector[Uri.Authority]] {
             case KnownValue(services) =>
               services.pure[F]
             case AwaitingValue(d) =>
-              Tracer[F]
-                .span("awaiting_service_availability", Attribute.from(serviceName))
-                .surround(d.get)
+              metrics.awaitingInstance(serviceName).surround {
+                Tracer[F]
+                  .span("awaiting_service_availability", Attribute.from(serviceName))
+                  .surround(d.get)
+              }
           }
           .flatMap { services =>
             Random[F]
@@ -226,6 +233,8 @@ private class ConsulServiceDiscoveryAlgImpl[F[_] : Temporal : Logger : Random : 
   /**
    * Long-polls the Consul API for the set of available instances of the given named service, emitting the instances
    * each successful lookup finds. Failed lookups are retried with backoff, so the stream runs until it's interrupted.
+   * The `Resource` registers the stream as one discovery process for `consul.service.instance.count`, so release it
+   * only after the stream has stopped.
    *
    * @param serviceName the service to look up in the Consul API
    * @param consulBase the base URI where the Consul API can be accessed, e.g. [[http://localhost:8500]]
@@ -236,22 +245,26 @@ private class ConsulServiceDiscoveryAlgImpl[F[_] : Temporal : Logger : Random : 
                       consulBase: Uri,
                       longPollTimeout: FiniteDuration,
                       client: Client[F],
-                     ): Stream[F, Vector[Uri.Authority]] =
-    Stream.unfoldEval(none[ConsulIndex] -> maxRetryDelayWithoutInstances) { case (maybeIndex, maxRetryDelay) =>
-        retryWithBackoff(maxRetryDelay) {
-          inNewLinkedRootSpan(serviceName) { // since this is a background task, it doesn't make sense
-                                             // to directly attach it to the trace that initially started it,
-                                             // but linking it to the new root span is helpful
-            lookup(serviceName, consulBase, maybeIndex, longPollTimeout, client)
-          }
-            .onError { case ex =>
-              Logger[F].warn(ex)("🔥 An exception occurred getting service details from Consul; retrying")
+                     ): Resource[F, Stream[F, Vector[Uri.Authority]]] =
+    instanceCountRecorder(serviceName).map { recordInstances =>
+      Stream.unfoldEval(none[ConsulIndex] -> maxRetryDelayWithoutInstances) { case (maybeIndex, maxRetryDelay) =>
+          retryWithBackoff(maxRetryDelay) {
+            inNewLinkedRootSpan(serviceName) { // since this is a background task, it doesn't make sense
+                                               // to directly attach it to the trace that initially started it,
+                                               // but linking it to the new root span is helpful
+              lookup(serviceName, consulBase, maybeIndex, longPollTimeout, client)
             }
-        }.map { case (authorities, nextIndex) =>
-          val nextMaxRetryDelay = if (authorities.isEmpty) maxRetryDelayWithoutInstances else maxRetryDelayWithInstances
-          (authorities, nextIndex -> nextMaxRetryDelay).some // this stream will unfold forever (well, until it's interrupted)
+              .onError { case ex =>
+                Logger[F].warn(ex)("🔥 An exception occurred getting service details from Consul; retrying") >>
+                  metrics.lookupFailed(serviceName, ex)
+              }
+          }.map { case (authorities, nextIndex) =>
+            val nextMaxRetryDelay = if (authorities.isEmpty) maxRetryDelayWithoutInstances else maxRetryDelayWithInstances
+            (authorities, nextIndex -> nextMaxRetryDelay).some // this stream will unfold forever (well, until it's interrupted)
+          }
         }
-      }
+        .evalTap(recordInstances)
+    }
 
   /**
    * Starts a background process tied to the scope of the returned `Resource` that will
@@ -270,9 +283,63 @@ private class ConsulServiceDiscoveryAlgImpl[F[_] : Temporal : Logger : Random : 
                                   client: Client[F],
                                  ): Resource[F, Signal[F, Vector[Uri.Authority]]] =
     lookups(serviceName, consulBase, longPollTimeout, client)
-      .hold1Resource
+      .flatMap(_.hold1Resource)
       .map(_.changes)
       .onFinalize(Logger[F].trace(s"👋 shutting down continuallyUpdating($serviceName, …)"))
+
+  /**
+   * Registers this discovery process's instance count for `serviceName` in `instanceCounts`, updating it after each
+   * lookup and removing it when the resource is released, and registers the process's `consul.service.instance.count`
+   * callback for as long as the resource is in scope. A failure to register the callback is logged, not raised, so
+   * metrics can't stop discovery, and the process then leaves its count out of `instanceCounts`, so it can't become the
+   * process that observes (see `observedInstanceCount`) and blank the service's series. Every process polls the same
+   * Consul, so the other processes' counts stand in for its count.
+   */
+  private def instanceCountRecorder(serviceName: ServiceName): Resource[F, Vector[Uri.Authority] => F[Unit]] =
+    Resource
+      .make(nextDiscoveryProcess.getAndUpdate(_.next))(process => updateInstanceCounts(serviceName)(_ - process))
+      .flatMap { process =>
+        metrics
+          .observingInstanceCount(serviceName, observedInstanceCount(serviceName, process))
+          .as(recordInstanceCount(serviceName, process))
+          .handleErrorWith { (error: Throwable) =>
+            Logger[F]
+              .error(error)(s"🔥 failed to observe consul.service.instance.count for $serviceName; discovery continues")
+              .as(skipInstanceCount)
+              .toResource
+          }
+      }
+
+  private def recordInstanceCount(serviceName: ServiceName, process: DiscoveryProcess): Vector[Uri.Authority] => F[Unit] =
+    authorities => updateInstanceCounts(serviceName)(_.updated(process, authorities.length.toLong))
+
+  private val skipInstanceCount: Vector[Uri.Authority] => F[Unit] =
+    _ => ().pure[F]
+
+  private def updateInstanceCounts(serviceName: ServiceName)
+                                  (update: Map[DiscoveryProcess, Long] => Map[DiscoveryProcess, Long]): F[Unit] =
+    instanceCounts.update { countsByService =>
+      val after = update(countsByService.getOrElse(serviceName, Map.empty[DiscoveryProcess, Long]))
+      if (after.isEmpty) countsByService - serviceName else countsByService.updated(serviceName, after)
+    }
+
+  /**
+   * What `process`'s callback observes for `consul.service.instance.count`: the most instances any running discovery
+   * process for `serviceName` last found. Every process polls the same Consul, so when instances are added, a process
+   * that hasn't caught up yet doesn't pull the max down; when instances are removed, though, a process that hasn't
+   * caught up keeps the max high until its long poll returns.
+   *
+   * Only the earliest-started process that has finished a lookup observes, so each collection gets one observation per
+   * service; the others observe nothing. Once every process for the service is released, no callback observes it, and
+   * the series stops being exported. A collection racing a change of observer (the observing process's release, or an
+   * earlier-started process finishing its first lookup) may see none or two.
+   */
+  private def observedInstanceCount(serviceName: ServiceName, process: DiscoveryProcess): F[Option[Long]] =
+    instanceCounts.get.map {
+      _.get(serviceName)
+        .filter(_.keys.minByOption(_.startOrder).contains(process))
+        .flatMap(_.values.maxOption)
+    }
 
   /**
    * The background spans end whenever the discovery resource is released, which is part of normal operation, so
@@ -346,20 +413,33 @@ object ConsulServiceDiscoveryAlg {
    * real tracer can move the background process out of the caller's trace, so with `TracerProvider.noop` here, spans
    * recorded by an instrumented `client` join the trace of whichever request started the background process.
    *
+   * Metrics (the number of instances known for each service, how long callers wait for an instance, and failed
+   * lookups) are recorded with the `MeterProvider`; pass `MeterProvider.noop` to turn them off.
+   *
    * @param consulBaseUri the base URI of the Consul API to call to resolve service addresses
    * @param longPollTimeout how long to hold an open connection to the Consul API, waiting for a state change to be reported
    * @param client the http4s `Client[F]` used to make requests of the Consul API
    * @tparam F the effect in which to operate
    * @return a new instance of `ConsulServiceDiscoveryAlg[F]`
    */
-  def apply[F[_] : Temporal : LoggerFactory : Random : TracerProvider](consulBaseUri: Uri,
-                                                                       longPollTimeout: FiniteDuration,
-                                                                       client: Client[F]): F[ConsulServiceDiscoveryAlg[F]] =
+  def apply[F[_] : Temporal : LoggerFactory : Random : TracerProvider : MeterProvider](consulBaseUri: Uri,
+                                                                                       longPollTimeout: FiniteDuration,
+                                                                                       client: Client[F]): F[ConsulServiceDiscoveryAlg[F]] =
+    DiscoveryMetrics[F].flatMap(withMetrics(consulBaseUri, longPollTimeout, client, _))
+
+  /** Like `apply`, but records with the given `metrics` instead of building them with a `MeterProvider`. */
+  private[consul] def withMetrics[F[_] : Temporal : LoggerFactory : Random : TracerProvider](consulBaseUri: Uri,
+                                                                                            longPollTimeout: FiniteDuration,
+                                                                                            client: Client[F],
+                                                                                            metrics: DiscoveryMetrics[F],
+                                                                                           ): F[ConsulServiceDiscoveryAlg[F]] =
     LoggerFactory[F]
       .create(LoggerName("com.dwolla.consul.ConsulServiceDiscoveryAlg"))
       .flatMap { implicit l =>
-        LibraryTracer[F].map { implicit tracer =>
-          new ConsulServiceDiscoveryAlgImpl(consulBaseUri, longPollTimeout, client)
+        LibraryTracer[F].flatMap { implicit tracer =>
+          (Ref[F].of(DiscoveryProcess.first), Ref[F].of(Map.empty[ServiceName, Map[DiscoveryProcess, Long]])).mapN {
+            new ConsulServiceDiscoveryAlgImpl(consulBaseUri, longPollTimeout, client, metrics, _, _)
+          }
         }
       }
 
@@ -407,6 +487,15 @@ object ConsulServiceDiscoveryAlg {
         query = redactedQuery(uri.query),
       )
       .renderString
+}
+
+/** Numbers a discovery process by when it started, so the earliest running process for a service can be told apart. */
+private final case class DiscoveryProcess(startOrder: Long) extends AnyVal {
+  def next: DiscoveryProcess = DiscoveryProcess(startOrder + 1)
+}
+
+private object DiscoveryProcess {
+  val first: DiscoveryProcess = DiscoveryProcess(0L)
 }
 
 private[consul] object AnsiColorCodes {
