@@ -14,6 +14,11 @@ API uses "[blocking queries](https://www.consul.io/api/features/blocking)" imple
 to immediately notify listeners when its internal state changes. For this reason, we recommend 
 constructing a second `Client[F]` with a much longer timeout.
 
+If Consul needs an ACL token, send it in the `X-Consul-Token` header, added by the client you pass to
+`ConsulServiceDiscoveryAlg` (for example, with a small client middleware), rather than putting credentials in the
+Consul base URI. The library redacts credentials from the URIs it records, but exceptions are logged and recorded as
+the client raised them, and some include the URI's user info.
+
 ```scala
 import cats.effect._, cats.syntax.all._, cats.effect.std._
 import com.dwolla.consul.ConsulServiceDiscoveryAlg
@@ -151,6 +156,10 @@ Scala 2.12 is no longer published (Scala 3 and 2.13 remain).
   `uri.resolved`. The other attributes from 0.3 are no longer set. Every URI the library records (`url.full`,
   `uri.original`, and `uri.resolved`) has its user info redacted, along with the values of Consul's `token` query
   parameter and of the query parameters the semantic conventions say to redact by default (such as `sig`).
+  Exceptions are logged and recorded as the HTTP client raised them, though, and some include parts of the request
+  URI: http4s's `ConnectionFailure`, for one, includes the authority, with any user info, in its message. So prefer
+  sending a Consul ACL token in the `X-Consul-Token` header, added by the client you pass in, over putting credentials
+  in the Consul base URI.
 - An error marks a span as Error and records the exception. Cancelling background discovery (for example, by releasing
   its resource) does not mark its spans as errors, but cancelling a caller's resolve does.
 - The companions provide otel4s `Attribute` instances for your own spans: `ServiceName` → `consul.service.name`,

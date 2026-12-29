@@ -479,6 +479,9 @@ object ConsulServiceDiscoveryAlg {
    * (Consul's `token`, and the semantic conventions' defaults, such as `sig`) replaced by `REDACTED`. Every URI this
    * library renders on a span or in a log goes through it. The semantic conventions forbid user info in `url.full`,
    * and ask instrumentations to scrub other sensitive values they can identify.
+   *
+   * Exceptions are logged and recorded as the client raised them, and some carry parts of the URI: http4s's
+   * `ConnectionFailure`, for one, puts the request's authority, including any user info, in its message.
    */
   private[consul] def redactedUriString(uri: Uri): String =
     uri
