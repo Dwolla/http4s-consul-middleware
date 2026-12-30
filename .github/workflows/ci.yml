@@ -28,15 +28,11 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-24.04]
-        scala: [3, 2.13, 2.12]
+        scala: [3, 2.13]
         java: [temurin@17]
         project: [rootJS, rootJVM, rootNative, http4s-consul-middlewareNative]
         exclude:
-          - scala: 2.12
-            project: rootJS
           - scala: 2.13
-            project: rootNative
-          - scala: 2.12
             project: rootNative
           - scala: 3
             project: http4s-consul-middlewareNative
@@ -192,26 +188,6 @@ jobs:
           tar xf targets.tar
           rm targets.tar
 
-      - name: Download target directories (2.12, rootJVM)
-        uses: actions/download-artifact@v6
-        with:
-          name: target-${{ matrix.os }}-${{ matrix.java }}-2.12-rootJVM
-
-      - name: Inflate target directories (2.12, rootJVM)
-        run: |
-          tar xf targets.tar
-          rm targets.tar
-
-      - name: Download target directories (2.12, http4s-consul-middlewareNative)
-        uses: actions/download-artifact@v6
-        with:
-          name: target-${{ matrix.os }}-${{ matrix.java }}-2.12-http4s-consul-middlewareNative
-
-      - name: Inflate target directories (2.12, http4s-consul-middlewareNative)
-        run: |
-          tar xf targets.tar
-          rm targets.tar
-
       - name: Import signing key
         if: env.PGP_SECRET != '' && env.PGP_PASSPHRASE == ''
         env:
@@ -269,5 +245,5 @@ jobs:
       - name: Submit Dependencies
         uses: scalacenter/sbt-dependency-submission@v2
         with:
-          modules-ignore: rootjs_3 rootjs_2.13 rootjs_2.12 smithy4s-consul-middleware-tests_native0.5_3 smithy4s-consul-middleware-tests_3 smithy4s-consul-middleware-tests_2.13 smithy4s-consul-middleware-tests_2.12 smithy4s-consul-middleware-tests_sjs1_3 smithy4s-consul-middleware-tests_sjs1_2.13 rootjvm_3 rootjvm_2.13 rootjvm_2.12 rootnative_3 rootnative_2.13 rootnative_2.12
+          modules-ignore: rootjs_3 rootjs_2.13 smithy4s-consul-middleware-tests_native0.5_3 smithy4s-consul-middleware-tests_3 smithy4s-consul-middleware-tests_2.13 smithy4s-consul-middleware-tests_sjs1_3 smithy4s-consul-middleware-tests_sjs1_2.13 rootjvm_3 rootjvm_2.13 rootnative_3 rootnative_2.13
           configs-ignore: test scala-tool scala-doc-tool test-internal
