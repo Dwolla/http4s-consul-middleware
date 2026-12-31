@@ -7,6 +7,10 @@ to discover an available instance of the service `service-name`. For example, if
 a service named `httpd` available at `127.0.0.1:80`, a request made to `consul://httpd/example/path`
 would be rewritten and requested from `http://127.0.0.1:80/example/path`.
 
+Discovery skips, with a warning, any Consul entry where neither `Service.Address` nor `Node.Address` is an IP address,
+or whose port is invalid. If Consul returns entries and every one of them is like that, the lookup fails instead: it is
+retried with backoff, and the instances already known stay in use.
+
 ## Usage
 
 http4s middleware wrap an underlying `Client[F]`, so we need to have such a client available. Consul's
@@ -106,17 +110,17 @@ metrics off.
 | `consul.service.wait.duration`  | `Double` histogram       | `s`          | `consul.service.name`, `error.type` |
 | `consul.lookup.failures`        | `Long` counter           | `{failure}`  | `consul.service.name`, `error.type` |
 
-- `consul.service.instance.count` is the number of healthy instances background discovery knows for the service. When
-  more than one internal poller runs for the same service, it's the most any of them last found. It's an observable
-  gauge, so it's reported at every collection from the service's first completed lookup on, and it stops being reported,
-  rather than reporting 0, once discovery for the service is released: a 0 always means Consul found no healthy
-  instances. The exception is otel4s-sdk 0.19 with delta temporality, which keeps exporting an observable gauge's last
-  observation after its callback is released, so there a released service's last count stays in the export; with
-  cumulative temporality, the default for the otel4s SDK's OTLP exporter, or with the OpenTelemetry Java SDK (through
-  otel4s-oteljava) under either temporality, the series stops. The series is keyed only by service name, so two
-  `ConsulServiceDiscoveryAlg`s in one app (for example, one per datacenter) that discover the same service share it:
-  each observes its own count, and the exported value is whichever observation the SDK keeps (the last one), not their
-  sum.
+- `consul.service.instance.count` is the number of healthy instances background discovery knows for the service (entries
+  it skipped because they couldn't be decoded aren't counted). When more than one internal poller runs for the same
+  service, it's the most any of them last found. It's an observable gauge, so it's reported at every collection from the
+  service's first completed lookup on, and it stops being reported, rather than reporting 0, once discovery for the
+  service is released: a 0 always means Consul found no healthy instances. The exception is otel4s-sdk 0.19 with delta
+  temporality, which keeps exporting an observable gauge's last observation after its callback is released, so there a
+  released service's last count stays in the export; with cumulative temporality, the default for the otel4s SDK's OTLP
+  exporter, or with the OpenTelemetry Java SDK (through otel4s-oteljava) under either temporality, the series stops. The
+  series is keyed only by service name, so two `ConsulServiceDiscoveryAlg`s in one app (for example, one per datacenter)
+  that discover the same service share it: each observes its own count, and the exported value is whichever observation
+  the SDK keeps (the last one), not their sum.
 - `consul.service.wait.duration` records how long a caller of `authorityForService` (and so a request through the
   middleware) waited for an instance of the service to become known, including while a new discovery process makes
   its first lookup, so the first request for a service usually records a wait. Callers that didn't have to wait record
@@ -145,14 +149,15 @@ Scala 2.12 is no longer published (Scala 3 and 2.13 remain).
   `TracerProvider.noop` while its `Client[F]` is instrumented with a real provider, the client's spans join the trace of
   the request that first looked up the service, for as long as discovery runs.
 - `authorityForService` no longer waits for Consul before it's acquired. It returns as soon as its background process
-  has started, and its getter waits until an instance is known, whether the first lookup hasn't returned yet or
-  Consul reports no instances. `authoritiesForService` still waits for the first lookup. An app that acquired
-  `authorityForService` at startup used to hold startup until Consul answered; now it can start, and possibly pass a
-  health check, while Consul is down. To hold startup again, either:
+  has started, and its getter waits until an instance is known, whether the first lookup hasn't succeeded yet or
+  Consul reports no instances. A lookup doesn't succeed if none of the instances Consul reports can be decoded.
+  `authoritiesForService` still waits for the first successful lookup. An app that acquired `authorityForService` at
+  startup used to hold startup until Consul answered; now it can start, and possibly pass a health check, while Consul
+  is down. To hold startup again, either:
   - call the getter once before declaring the app ready, e.g. `authorityForService(name).evalTap(identity)`. That waits
     until an instance is known, which is stricter than before: 0.3's acquisition returned even when Consul answered
     with no instances; or
-  - acquire `authoritiesForService(name)`, which still waits for Consul's first answer, as before. It runs its own
+  - acquire `authoritiesForService(name)`, which still waits for the first successful lookup, as before. It runs its own
     background process, separate from `authorityForService`'s.
 
   The middlewares and `ConsulUriResolver` start discovery lazily, per request, through their `KeyPool`, so apps that

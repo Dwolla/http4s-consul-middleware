@@ -14,7 +14,7 @@ import com.dwolla.consul.ConsulApi.ServiceProgression
 import com.dwolla.consul.arbitraries._
 import io.circe.literal._
 import io.circe.syntax._
-import io.circe.{Encoder, Json}
+import io.circe.{Encoder, Errors, Json}
 import fs2._
 import fs2.concurrent.SignallingRef
 import munit.{CatsEffectSuite, ScalaCheckEffectSuite}
@@ -585,6 +585,114 @@ class ConsulServiceDiscoveryAlgSpec
     }
   }
 
+  private val partlyDecodableServiceName = ServiceName("partly-decodable-service")
+
+  private def decodableService(address: Option[IpAddress], nodeAddress: IpAddress, port: Port): ConsulApi.Service =
+    ConsulApi.Service(partlyDecodableServiceName, address, nodeAddress, port, isHealthy = true)
+
+  private val genDecodableService: Gen[ConsulApi.Service] =
+    for {
+      address <- arbitrary[Option[IpAddress]]
+      nodeAddress <- arbitrary[IpAddress]
+      port <- arbitrary[Port]
+    } yield decodableService(address, nodeAddress, port)
+
+  private val genEntry: Gen[Either[Json, ConsulApi.Service]] =
+    Gen.oneOf(genUndecodableEntry.map(_.asLeft), genDecodableService.map(_.asRight))
+
+  private def warnings(logged: Vector[LogMessage]): Vector[LogMessage] =
+    logged.filter(_.level == LogLevel.Warn)
+
+  test("a lookup yields exactly the entries it can decode, warning once if it skipped any, and fails if it can decode none") {
+    PropF.forAllF(Gen.resize(10, Gen.listOf(genEntry))) { (entries: List[Either[Json, ConsulApi.Service]]) =>
+      val body = Json.fromValues(entries.map(_.fold(identity, _.asJson)))
+      val decodable = entries.toVector.collect { case Right(service) =>
+        Uri.Authority(None, Host.fromIpAddress(service.address.getOrElse(service.nodeAddress)), service.port.value.some)
+      }
+      val skipped = entries.count(_.isLeft)
+      val noneDecodable = entries.nonEmpty && decodable.isEmpty
+
+      val program =
+        // the second answer is what's seen if the lookup of `body` fails; it's delayed so it can't replace `body`'s first
+        ConsulApi.scripted(Vector(AnswersWith(body), AnswersAfter(1.second, Vector(backoffService)), NeverAnswers)).flatMap { case (client, _) =>
+          withAlg(client) {
+            _.authoritiesForService(partlyDecodableServiceName).use(identity).timeout(1.minute)
+          }
+        }
+
+      TestControl.executeEmbed(program).map { case (authorities, logged) =>
+        if (noneDecodable) {
+          assertEquals(authorities, Vector(backoffServiceAuthority))
+          assertEquals(retryWarnings(logged).length, 1, logged)
+          assertEquals(warnings(logged), retryWarnings(logged))
+        } else {
+          assertEquals(authorities, decodable)
+          assertEquals(warnings(logged).length, if (skipped == 0) 0 else 1, logged)
+          warnings(logged).foreach { warning =>
+            assert(warning.message.contains(partlyDecodableServiceName.value), warning.message)
+            assert(warning.message.contains(s"skipped $skipped of ${entries.length} "), warning.message)
+            assert(warning.message.contains("could not be decoded"), warning.message)
+          }
+        }
+        logged.foreach(message => assert(!message.message.contains(nodeMetadata), message.message))
+      }
+    }
+  }
+
+  test("a lookup skips an entry whose addresses are both hostnames, naming the field it couldn't decode") {
+    val body = Json.arr(backoffService.asJson, hostnameEntry)
+
+    val program =
+      ConsulApi.scripted(Vector(AnswersWith(body), NeverAnswers)).flatMap { case (client, _) =>
+        withAlg(client) {
+          _.authoritiesForService(backoffServiceName).use(identity).timeout(1.minute)
+        }
+      }
+
+    TestControl.executeEmbed(program).map { case (authorities, logged) =>
+      assertEquals(authorities, Vector(backoffServiceAuthority))
+      assertEquals(warnings(logged).length, 1, logged)
+      warnings(logged).foreach { warning =>
+        assert(warning.message.contains(backoffServiceName.value), warning.message)
+        assert(warning.message.contains("skipped 1 of 2 "), warning.message)
+        assert(warning.message.contains(".Service.Address: IP address could not be decoded"), warning.message)
+        assert(warning.message.contains(".Node.Address: IP address could not be decoded"), warning.message)
+      }
+    }
+  }
+
+  test("when every entry is undecodable, the lookup fails and is retried, so authoritiesForService waits for one it can decode") {
+    val program =
+      ConsulApi.scripted(Vector(AnswersWith(Json.arr(hostnameEntry)), answers, NeverAnswers)).flatMap { case (client, _) =>
+        withAlg(client) {
+          _.authoritiesForService(backoffServiceName).use(identity).timeout(1.minute)
+        }
+      }
+
+    TestControl.executeEmbed(program).map { case (authorities, logged) =>
+      assertEquals(authorities, Vector(backoffServiceAuthority))
+      assertEquals(retryWarnings(logged).length, 1, logged)
+      assertEquals(warnings(logged), retryWarnings(logged))
+      assertEquals(retryWarnings(logged).map(_.throwOpt.collect { case Errors(failures) => failures.length }), Vector(2.some), logged)
+    }
+  }
+
+  test("a lookup whose response has an entry that isn't an object fails and is retried") {
+    val body = Json.arr(backoffService.asJson, Json.fromString("not an entry"))
+
+    val program =
+      ConsulApi.scripted(Vector(AnswersWith(body), answers, NeverAnswers)).flatMap { case (client, _) =>
+        withAlg(client) {
+          _.authoritiesForService(backoffServiceName).use(identity).timeout(1.minute)
+        }
+      }
+
+    TestControl.executeEmbed(program).map { case (authorities, logged) =>
+      assertEquals(authorities, Vector(backoffServiceAuthority))
+      assertEquals(retryWarnings(logged).map(_.throwOpt.collect { case _: Errors => () }), Vector(().some), logged)
+    }
+  }
+
   test("releasing the resource while a lookup is in flight finalizes promptly") {
     val program =
       ConsulApi.scripted(Vector(answers, NeverAnswers)).flatMap { case (client, requests) =>
@@ -610,6 +718,33 @@ class ConsulServiceDiscoveryAlgSpec
   }
 }
 object ConsulServiceDiscoveryAlgSpec {
+  /** Stands in for the node metadata a Consul entry can carry, which must stay out of the logs. */
+  private val nodeMetadata = "node-metadata-marker"
+
+  private def rawEntry(serviceAddress: String, nodeAddress: String, port: Int): Json =
+    json"""{
+      "Node": {"Address": $nodeAddress, "Meta": {"note": $nodeMetadata}},
+      "Service": {"Address": $serviceAddress, "Port": $port}
+    }"""
+
+  private[consul] val hostnameEntry: Json = rawEntry("service.example.com", "node.example.com", 8080)
+
+  private val genHostname: Gen[String] = Gen.identifier.map(_ + ".example.com")
+
+  /** An entry with no IP address to use, or with a port out of range. */
+  private val genUndecodableEntry: Gen[Json] =
+    Gen.oneOf(
+      for {
+        serviceAddress <- Gen.oneOf(Gen.const(""), genHostname)
+        nodeAddress <- genHostname
+        port <- arbitrary[Port]
+      } yield rawEntry(serviceAddress, nodeAddress, port.value),
+      for {
+        address <- arbitrary[IpAddress]
+        port <- Gen.oneOf(Gen.choose(Int.MinValue, -1), Gen.choose(65536, Int.MaxValue))
+      } yield rawEntry(address.toString, address.toString, port),
+    )
+
   private val spanStartFailure = new RuntimeException("simulated failure to start a span")
 
   /** A real SDK tracer provider whose spans can't start, because generating a span's ID fails. */
@@ -747,6 +882,8 @@ object ConsulApi {
     final case class AnswersAfter(duration: FiniteDuration, instances: Vector[Service]) extends ScriptedOutcome
     final case class FailsAfter(duration: FiniteDuration) extends ScriptedOutcome
     case object NeverAnswers extends ScriptedOutcome
+    /** Answers with `body` as it is, for responses that `Service` can't express. */
+    final case class AnswersWith(body: Json) extends ScriptedOutcome
     /** Sends the response headers, then a body that never sends a byte or ends. */
     case object BodyNeverEnds extends ScriptedOutcome
     val failsImmediately: ScriptedOutcome = FailsAfter(Duration.Zero)
@@ -773,7 +910,7 @@ object ConsulApi {
             requests.modify { seen =>
               val outcome = outcomes.lift(seen.length).getOrElse(failsImmediately)
               val answered = outcome match {
-                case Answers(_) | AnswersAfter(_, _) => true
+                case Answers(_) | AnswersAfter(_, _) | AnswersWith(_) => true
                 case FailsAfter(_) | NeverAnswers | BodyNeverEnds => false
               }
               (seen :+ ScriptedRequest(answered, now), (seen.length, outcome))
@@ -788,6 +925,8 @@ object ConsulApi {
               Response[IO](Status.Ok).withEntity(instances.asJson).pure[IO].delayBy(duration)
             case (_, FailsAfter(duration)) =>
               scriptedFailure.raiseError[IO, Response[IO]].delayBy(duration)
+            case (_, AnswersWith(body)) =>
+              Response[IO](Status.Ok).withEntity(body).pure[IO]
             case (_, NeverAnswers) =>
               IO.never
             case (_, BodyNeverEnds) =>

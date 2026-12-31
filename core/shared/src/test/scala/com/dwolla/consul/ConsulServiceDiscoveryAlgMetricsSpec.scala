@@ -7,6 +7,8 @@ import cats.effect.std.Random
 import cats.effect.testkit.TestControl
 import cats.syntax.all._
 import com.comcast.ip4s._
+import io.circe.Json
+import io.circe.syntax._
 import munit.CatsEffectSuite
 import org.http4s.client.Client
 import org.http4s.syntax.all._
@@ -552,6 +554,43 @@ class ConsulServiceDiscoveryAlgMetricsSpec extends CatsEffectSuite {
         assertEquals(attribute(errorTypeKey)(point), "java.io.IOException".some)
         assertEquals(point.value, failedRequests.length.toLong)
       }
+    }
+  }
+
+  test("consul.lookup.failures doesn't count a lookup that skips entries it can't decode") {
+    val program = MetricsTestkit.inMemory[IO]().use { testkit =>
+      implicit val meterProvider: MeterProvider[IO] = testkit.meterProvider
+
+      val body = Json.arr(first.asJson, ConsulServiceDiscoveryAlgSpec.hostnameEntry)
+
+      ConsulApi.scripted(Vector(AnswersWith(body), NeverAnswers)).flatMap { case (client, _) =>
+        alg(client).flatMap(_.authoritiesForService(serviceName).surround(IO.sleep(1.second)).timeout(1.minute))
+      }
+        .product(testkit.collectMetrics)
+    }
+
+    TestControl.executeEmbed(program).map { case (_, metrics) =>
+      assertEquals(named(lookupFailuresMetricName)(metrics).flatMap(longSumPoints), List.empty[PointData.LongNumber])
+    }
+  }
+
+  test("a response with no entry that can be decoded is counted as a failure, and the instances already known are kept") {
+    val program = MetricsTestkit.inMemory[IO]().use { testkit =>
+      implicit val meterProvider: MeterProvider[IO] = testkit.meterProvider
+
+      val body = Json.arr(ConsulServiceDiscoveryAlgSpec.hostnameEntry)
+
+      ConsulApi.scripted(Vector(Answers(Vector(first)), AnswersWith(body), NeverAnswers)).flatMap { case (client, _) =>
+        alg(client).flatMap(_.authorityForService(serviceName).use(IO.sleep(1.second) >> _).timeout(1.minute))
+      }
+        .product(testkit.collectMetrics)
+    }
+
+    TestControl.executeEmbed(program).map { case (authority, metrics) =>
+      assertEquals(authority.port, first.port.value.some)
+
+      val points = named(lookupFailuresMetricName)(metrics).flatMap(longSumPoints)
+      assertEquals(points.map(point => attribute(errorTypeKey)(point) -> point.value), List("io.circe.Errors".some -> 1L), points)
     }
   }
 
