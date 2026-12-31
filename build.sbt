@@ -128,7 +128,7 @@ lazy val `consul-discoverable-smithy-spec` = project
         path.equalsIgnoreCase("META-INF/smithy/manifest")
       },
     resolvers += Resolver.mavenLocal,
-    libraryDependencies += "software.amazon.smithy" % "smithy-model" % "1.74.1",
+    libraryDependencies += "software.amazon.smithy" % "smithy-model" % "1.75.1",
     tlVersionIntroduced := Map("3" -> "0.3.4", "2.13" -> "0.3.4"),
     // Libraries built against different releases of this module meet in one app, so no release may
     // remove, rename, or incompatibly change a shape or trait an earlier release defined. Declaring
