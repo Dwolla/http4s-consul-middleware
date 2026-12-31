@@ -6,6 +6,8 @@ import cats.effect.std.Random
 import cats.effect.testkit.TestControl
 import cats.syntax.all._
 import com.comcast.ip4s._
+import io.circe.Json
+import io.circe.syntax._
 import munit.CatsEffectSuite
 import org.http4s._
 import org.http4s.client.Client
@@ -258,6 +260,27 @@ class ConsulServiceDiscoveryAlgTracingSpec extends CatsEffectSuite {
       }
       roots.foreach { root =>
         assert(root.links.elements.map(_.spanContext).contains(caller.spanContext), root)
+      }
+    }
+  }
+
+  test("a lookup that skips entries it can't decode does not mark its spans as errors") {
+    val body = Json.arr(service.asJson, ConsulServiceDiscoveryAlgSpec.hostnameEntry)
+
+    val program = traced { implicit tracerProvider =>
+      ConsulApi.scripted(Vector(AnswersWith(body), NeverAnswers)).flatMap { case (client, _) =>
+        alg(consulBase, client).flatMap(_.authoritiesForService(serviceName).use(_ => IO.sleep(1.second)).timeout(1.minute))
+      }
+    }
+
+    TestControl.executeEmbed(program).map { case (_, spans) =>
+      // the lookup that skips, and the one that follows it, still in flight at release
+      val lookups = named(lookupSpanName)(spans)
+
+      assertEquals(lookups.length, 2, spans)
+      (lookups ++ named(continuallyUpdatingSpanName)(spans)).foreach { span =>
+        assertEquals(span.status.status, StatusCode.Unset, span)
+        assertEquals(span.events.elements, Vector.empty, span)
       }
     }
   }

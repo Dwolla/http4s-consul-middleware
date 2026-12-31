@@ -1,5 +1,6 @@
 package com.dwolla.consul
 
+import cats.data.NonEmptyList
 import cats.effect.kernel.Resource.ExitCase
 import cats.effect.std.Random
 import cats.effect.syntax.all._
@@ -28,7 +29,8 @@ trait ConsulServiceDiscoveryAlg[F[_]] { self =>
    * The background process will live as long as the `cats.effect.Resource[F, F[Vector[Uri.Authority]]]` is in scope.
    *
    * The `Resource` is acquired once the first lookup has succeeded, so acquiring it waits while Consul can't be
-   * reached. The getter returns the instances the latest lookup found, which may be none, without waiting.
+   * reached, or while none of the instances it reports can be decoded. The getter returns the instances the latest
+   * successful lookup found, which may be none, without waiting.
    *
    * @return a `cats.effect.Resource[F, F[Vector[Uri.Authority]]]` containing an effect that, when executed, contains the current set of available instances
    */
@@ -42,7 +44,8 @@ trait ConsulServiceDiscoveryAlg[F[_]] { self =>
    *
    * Unlike [[authoritiesForService]], the `Resource` is acquired as soon as the background process has started, without
    * waiting for Consul. Until an instance is known, because the first lookup hasn't succeeded yet or because Consul
-   * reports none, the getter semantically blocks until one is.
+   * reports none, the getter semantically blocks until one is. A lookup doesn't succeed if none of the instances Consul
+   * reports can be decoded.
    *
    * @return a `cats.effect.Resource[F, F[Uri.Authority]]` containing an effect that, when executed, contains a randomly selected instance, taken from the current set of available instances
    */
@@ -174,7 +177,7 @@ private class ConsulServiceDiscoveryAlgImpl[F[_] : Temporal : Logger : Random : 
    * @param index the index of the last known Consul state. If provided, Consul will interpret the request as a blocking query, and no response will be returned until Consul's state changes, or the [[longPollTimeout]] expires
    * @param longPollTimeout the maximum amount of time to wait before Consul should return a response
    * @param client the `org.http4s.client.Client[F]` used to interact with the Consul API. Should not time out a blocking query before the lookup's own deadline (see `consulAdditionalRandomWaitTimeFactor`)
-   * @return a `Vector` containing the currently available instances of the service, and optionally the Consul state index
+   * @return a `Vector` containing the currently available instances of the service (see `decodeInstances`), and optionally the Consul state index
    */
   private def lookup(serviceName: ServiceName,
                      consulBase: Uri,
@@ -204,18 +207,7 @@ private class ConsulServiceDiscoveryAlgImpl[F[_] : Temporal : Logger : Random : 
               Logger[F].trace(s"📠 ${AnsiColorCodes.red}Consul response ${AnsiColorCodes.reset}") >>
                 resp
                   .as[Json]
-                  .flatMap {
-                    _
-                      .asArray
-                      .toVector
-                      .flatten
-                      .traverse {
-                        _.asAccumulating[Uri.Authority]
-                          .toEither
-                          .leftMap(Errors(_))
-                          .liftTo[F]
-                      }
-                  }
+                  .flatMap(decodeInstances(serviceName, _))
                   .tupleRight(resp.headers.get[ConsulIndex])
             }
             // the deadline covers reading the body, not just receiving the headers, so a response that stalls
@@ -227,6 +219,35 @@ private class ConsulServiceDiscoveryAlgImpl[F[_] : Temporal : Logger : Random : 
             }
       }
   }
+
+  /**
+   * Decodes each entry of Consul's response on its own, so one bad registration can't stop discovery of the others: an
+   * entry that can't be decoded is skipped, with a warning. The lookup fails instead if Consul returned entries and none
+   * can be decoded, so the instances already known stay in use, or if an entry isn't even an object.
+   * The warning carries the decoding failures, not the entries, which can hold node metadata.
+   */
+  private def decodeInstances(serviceName: ServiceName, response: Json): F[Vector[Uri.Authority]] =
+    response
+      .asArray
+      .toVector
+      .flatten
+      .traverse { entry =>
+        val decoded = entry.asAccumulating[Uri.Authority].toEither
+        decoded.leftMap(Errors(_)).liftTo[F].unlessA(entry.isObject).as(decoded)
+      }
+      .flatMap { decodedEntries =>
+        val (skipped, instances) = decodedEntries.separate
+        val failures = skipped.flatMap(_.toList)
+        val warnAboutSkipped =
+          Logger[F]
+            .warn(s"⚠️ skipped ${skipped.length} of ${decodedEntries.length} Consul entries for $serviceName that couldn't be decoded: ${failures.map(_.getMessage).distinct.mkString("; ")}")
+            .whenA(skipped.nonEmpty)
+
+        NonEmptyList
+          .fromFoldable(failures)
+          .filter(_ => instances.isEmpty)
+          .fold(warnAboutSkipped.as(instances))(Errors(_).raiseError[F, Vector[Uri.Authority]])
+      }
 
   private def logFinalizeCase(serviceName: ServiceName): ExitCase => F[Unit] = {
     case Resource.ExitCase.Succeeded => Logger[F].trace(s"👋 finalized Succeeded lookup($serviceName, …).client.run")
