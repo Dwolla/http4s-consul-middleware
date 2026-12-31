@@ -45,7 +45,7 @@ ThisBuild / mergifySuccessConditions += MergifyCondition.Custom("#approved-revie
 
 lazy val log4catsVersion = "2.8.0"
 lazy val http4sVersion = "0.23.39"
-lazy val munitVersion = "1.3.6"
+lazy val munitVersion = "1.3.7"
 lazy val catsEffectVersion = "3.7.2"
 lazy val otel4sVersion = "1.1.0"
 lazy val otel4sSdkVersion = "0.19.4"
